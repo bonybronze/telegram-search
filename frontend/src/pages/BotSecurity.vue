@@ -50,22 +50,6 @@ const numbers = [
     max: 3600,
     hint: "次数用完后暂停该用户在当前聊天中的搜索验证。",
   },
-  {
-    key: "search_limit",
-    label: "每人搜索上限",
-    unit: "次 / 分钟",
-    min: 1,
-    max: 60,
-    hint: "计入搜索、验证题发送与结果翻页，已验证用户也受限制。",
-  },
-  {
-    key: "group_limit",
-    label: "每群搜索上限",
-    unit: "次 / 分钟",
-    min: 1,
-    max: 20,
-    hint: "全群共享额度，控制机器人的回复频率。",
-  },
 ];
 const { loading, error, load } = useLoad(null, async () => {
   const values = await api("/admin/api/bot-security");
@@ -115,9 +99,9 @@ async function save() {
       <div class="security-note">
         <el-icon :size="22"><Key /></el-icon>
         <div>
-          <strong>验证 + 限流，共同保护搜索</strong>
+          <strong>普通搜索不限次，验证保护独立生效</strong>
           <p>
-            每题仅本人可答，绑定聊天与消息。图片及顺序题适合提高交互门槛；点击确认强度较低。任何内置题型都不能保证识别所有自动化脚本。
+            搜索、翻页和分类切换不再设置调用额度。每题仅本人可答，绑定聊天与消息，答题频率和失败冷却仍生效。任何内置题型都不能保证识别所有自动化脚本。
           </p>
         </div>
       </div>

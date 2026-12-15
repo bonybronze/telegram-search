@@ -252,7 +252,10 @@ func parseTelegramMetadata(body, link string) (Row, error) {
 	return data, nil
 }
 func (a *App) submitTelegram(ctx context.Context, userID int64, raw string) (Row, error) {
-	return a.submitTelegramWithFields(ctx, userID, Row{"url": raw})
+	// This entry point is used by the bot's private /add flow. It has no
+	// per-hour submission quota, but still applies account, duplicate,
+	// metadata validation and approval checks below.
+	return a.submitTelegramFields(ctx, userID, Row{"url": raw}, false)
 }
 
 func (a *App) submitWebCatalog(ctx context.Context, userID int64, input Row) (Row, error) {
@@ -270,6 +273,10 @@ func (a *App) submitWebCatalog(ctx context.Context, userID int64, input Row) (Ro
 }
 
 func (a *App) submitTelegramWithFields(ctx context.Context, userID int64, input Row) (Row, error) {
+	return a.submitTelegramFields(ctx, userID, input, true)
+}
+
+func (a *App) submitTelegramFields(ctx context.Context, userID int64, input Row, enforceQuota bool) (Row, error) {
 	kind := str(input["type"])
 	manual := kind != "" && kind != "auto"
 	linkType := "other"
@@ -314,9 +321,12 @@ func (a *App) submitTelegramWithFields(ctx context.Context, userID int64, input 
 			return nil, &DomainError{Status: 409, Message: catalogDuplicateMessage(r, table == "submissions")}
 		}
 	}
-	// Claim the normal submission quota before any outgoing request.
-	if e = a.limitCatalogSubmission(userID); e != nil {
-		return nil, e
+	// Website submissions retain their existing quota. Private bot /add
+	// submissions do not consume or depend on that shared website bucket.
+	if enforceQuota {
+		if e = a.limitCatalogSubmission(userID); e != nil {
+			return nil, e
+		}
 	}
 	_, invite := telegramInviteURL(link)
 	meta, e := a.fetchTelegramMetadata(ctx, link)

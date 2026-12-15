@@ -11,11 +11,15 @@ import (
 	"unicode/utf8"
 )
 
-var securityDefaults = Row{"private_mode": "off", "group_mode": "off", "allow_group_override": 1, "trust_minutes": 30, "challenge_seconds": 180, "max_attempts": 3, "cooldown_seconds": 300, "search_limit": 30, "group_limit": 20}
+var securityDefaults = Row{"private_mode": "off", "group_mode": "off", "allow_group_override": 1, "trust_minutes": 30, "challenge_seconds": 180, "max_attempts": 3, "cooldown_seconds": 300}
 var verificationModes = []string{"off", "emoji", "button", "text", "math", "sequence", "random"}
 
 func (a *App) securitySettings() Row {
 	v := catalogMerge(securityDefaults, decode(a.setting("bot_security", "{}")))
+	// Older installations may retain these values. They no longer control
+	// ordinary bot searches and must not be exposed as effective settings.
+	delete(v, "search_limit")
+	delete(v, "group_limit")
 	return v
 }
 func (a *App) securityPolicy(botID, chatID int64) Row {
@@ -150,7 +154,7 @@ func (a *App) RegisterBotAdmin() {
 			Error(w, e)
 			return
 		}
-		bounds := map[string][2]int64{"allow_group_override": {0, 1}, "trust_minutes": {1, 1440}, "challenge_seconds": {30, 600}, "max_attempts": {1, 5}, "cooldown_seconds": {30, 3600}, "search_limit": {1, 60}, "group_limit": {1, 20}}
+		bounds := map[string][2]int64{"allow_group_override": {0, 1}, "trust_minutes": {1, 1440}, "challenge_seconds": {30, 600}, "max_attempts": {1, 5}, "cooldown_seconds": {30, 3600}}
 		for k, v := range b {
 			if k == "private_mode" || k == "group_mode" {
 				if !slices.Contains(verificationModes, str(v)) {
@@ -173,7 +177,7 @@ func (a *App) RegisterBotAdmin() {
 			Error(w, e)
 			return
 		}
-		a.Audit(id.ID, "更新机器人安全策略", "搜索验证与限流配置已保存")
+		a.Audit(id.ID, "更新机器人安全策略", "搜索验证与答题保护配置已保存")
 		JSON(w, id.Access.Project("bot_security", p))
 	})
 	a.Handle("GET /admin/api/bot-groups", "admin", "bot_groups.read", false, func(w http.ResponseWriter, r *http.Request, id *Identity) {

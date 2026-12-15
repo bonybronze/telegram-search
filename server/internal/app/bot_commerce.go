@@ -114,7 +114,7 @@ func (a *App) botCommerceCallback(ctx context.Context, cb Row, botID int64) erro
 	if parts == nil || chat <= 0 || chat != tg || boolean(from["is_bot"]) {
 		return cErr(403, "请在自己的私聊中操作钱包。")
 	}
-	if err := a.RateLimit("bot-callback:"+str(tg), 40, 60); err != nil {
+	if err := a.RateLimit("bot-commerce-callback:"+str(tg), 40, 60); err != nil {
 		return err
 	}
 	return a.withBotCommerceLock(ctx, botID, tg, func() error {

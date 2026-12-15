@@ -164,9 +164,6 @@ func (a *App) handleUpdate(ctx context.Context, u, bot Row) error {
 	if botDisposableCommand(command, arg) {
 		ctx = botCleanInput(ctx)
 	}
-	if e = a.RateLimit("bot:"+str(from["id"]), 30, 60); e != nil {
-		return a.sendText(ctx, chatID, e.Error(), replyContext(m))
-	}
 	run := func() error {
 		if command == "start" && strings.HasPrefix(arg, "auth_") && chatID > 0 {
 			return a.promptTelegramAuth(ctx, chatID, strings.TrimPrefix(arg, "auth_"), from)
@@ -543,9 +540,6 @@ func (a *App) botCallback(ctx context.Context, cb Row, botID int64) error {
 	if integer(s["revision"]) != integer(p[2]) {
 		return a.answerCallback(ctx, cb, "页面已经更新，请使用最新的按钮。", false)
 	}
-	if e = a.RateLimit("bot-callback:"+str(from["id"]), 40, 60); e != nil {
-		return a.answerCallback(ctx, cb, e.Error(), true)
-	}
 	if _, e = a.telegramUser(from); e != nil {
 		return a.answerCallback(ctx, cb, e.Error(), true)
 	}
@@ -667,9 +661,6 @@ func (a *App) menuCallback(ctx context.Context, cb Row) error {
 	if len(parts) != 3 || parts[1] != hash(encode(menu))[:10] {
 		return a.answerCallback(ctx, cb, "菜单已更新，请发送 /start。", true)
 	}
-	if e := a.RateLimit("bot-callback:"+str(from["id"]), 40, 60); e != nil {
-		return a.answerCallback(ctx, cb, e.Error(), true)
-	}
 	if parts[2] == "home" {
 		c, e := a.botCredentials()
 		if e != nil {
@@ -754,6 +745,11 @@ func (a *App) menuCallback(ctx context.Context, cb Row) error {
 func (a *App) botWebsiteLogin(ctx context.Context, chat int64, user Row) error {
 	if chat <= 0 || chat != integer(user["telegram_id"]) || !boolean(user["status"]) {
 		return cErr(403, "请使用已绑定的 Telegram 账号打开网站登录。")
+	}
+	// Login codes are credentials, not ordinary search/navigation. Keep their
+	// issuance bounded after removing the bot-wide interaction quota.
+	if err := a.RateLimit("bot-login-issue:"+str(chat), 6, 300); err != nil {
+		return err
 	}
 	cfg, e := a.CommerceConfig()
 	if e != nil {

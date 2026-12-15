@@ -65,7 +65,7 @@ func newBotCommerceFixture(t *testing.T, credit int64) *botCommerceFixture {
 		_, _ = a.DB.Exec("DELETE FROM ts_ad_orders WHERE slot_id=?", f.slotID)
 		_, _ = a.DB.Exec("DELETE FROM ts_ad_slots WHERE id=?", f.slotID)
 		for _, key := range []string{
-			"bot:" + str(tg), "bot-callback:" + str(tg),
+			"bot:" + str(tg), "bot-callback:" + str(tg), "bot-commerce-callback:" + str(tg),
 			"ad-buy:" + str(userID), "recharge-create:" + str(userID), "recharge-check:" + str(userID),
 		} {
 			_, _ = a.DB.Exec("DELETE FROM ts_rate_limits WHERE bucket=?", key)

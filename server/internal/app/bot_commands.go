@@ -48,6 +48,14 @@ func botCommandMenus() []botCommandMenu {
 			// Keep private navigation compact, while replacing both group
 			// scopes so an old administrator-specific menu cannot hide commands.
 			commands := start
+			if scope == "all_private_chats" {
+				// Private /add opens the reply-based submission flow. Group
+				// /add retains its separate role-checked group indexing flow.
+				commands = []botCommand{
+					{"start", "开始使用"},
+					{"add", "提交收录"},
+				}
+			}
 			if scope == "all_group_chats" || scope == "all_chat_administrators" {
 				commands = group
 			}

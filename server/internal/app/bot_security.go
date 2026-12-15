@@ -174,16 +174,6 @@ func (a *App) CaptchaTrusted(botID, chat, user int64) bool {
 	r, err := cOne(a.DB, "SELECT policy_hash,verified_until FROM ts_bot_verifications WHERE bot_id=? AND chat_id=? AND user_id=?", botID, chat, user)
 	return err == nil && r != nil && str(r["policy_hash"]) == str(p["hash"]) && integer(r["verified_until"]) > time.Now().Unix()
 }
-func (a *App) securityThrottle(botID, chat, user int64) error {
-	p := a.securitySettings()
-	if err := a.RateLimit(fmt.Sprintf("guard-search:%d:%d", botID, user), int(integer(p["search_limit"])), 60); err != nil {
-		return err
-	}
-	if chat < 0 {
-		return a.RateLimit(fmt.Sprintf("guard-chat:%d:%d", botID, chat), int(integer(p["group_limit"])), 60)
-	}
-	return nil
-}
 
 // CaptchaGate returns true when the search must wait for a challenge.
 func (a *App) CaptchaGate(ctx context.Context, m Row, botID int64, keyword string) (bool, error) {
@@ -192,7 +182,7 @@ func (a *App) CaptchaGate(ctx context.Context, m Row, botID int64, keyword strin
 	}
 	chat, user := integer(object(m["chat"])["id"]), integer(object(m["from"])["id"])
 	if a.CaptchaTrusted(botID, chat, user) {
-		return false, a.securityThrottle(botID, chat, user)
+		return false, nil
 	}
 	p := a.securityPolicy(botID, chat)
 	var puzzle securityPuzzle
@@ -211,9 +201,6 @@ func (a *App) CaptchaGate(ctx context.Context, m Row, botID int64, keyword strin
 			return nil, nil
 		}
 		if e = a.RateLimit(fmt.Sprintf("guard-issue:%d:%d:%d", botID, chat, user), 3, 60); e != nil {
-			return nil, e
-		}
-		if e = a.securityThrottle(botID, chat, user); e != nil {
 			return nil, e
 		}
 		puzzle, e = makeSecurityPuzzle(str(p["mode"]))

@@ -50,8 +50,12 @@ func TestBotCommandMenusSeparateChatRoles(t *testing.T) {
 				if len(commands) != want || commands["start"] != "开始菜单" || commands["add"] != "收录当前群组" || commands["update"] != "更新当前群组" {
 					t.Fatalf("incorrect Telegram group scope %q: %#v", scopeKey, commands)
 				}
+			} else if scope == "all_private_chats" {
+				if len(commands) != 2 || commands["start"] != "开始使用" || commands["add"] != "提交收录" {
+					t.Fatalf("private command scope must expose /add: %#v", commands)
+				}
 			} else if len(commands) != 1 || commands["start"] != "开始使用" {
-				t.Fatalf("Telegram private/default scope %q must show only /start: %#v", scopeKey, commands)
+				t.Fatalf("Telegram default scope must show only /start: %#v", commands)
 			}
 			for command, description := range commands {
 				if command == "bd" || strings.Contains(description, "绑定当前群组") {
@@ -65,20 +69,20 @@ func TestBotCommandMenusSeparateChatRoles(t *testing.T) {
 			}
 		}
 	}
-	for _, command := range []string{"search", "discover", "add", "account", "wallet", "recharge", "ads", "cancel", "login", "help"} {
+	for _, command := range []string{"search", "discover", "account", "wallet", "recharge", "ads", "cancel", "login", "help"} {
 		if !botCommandAllowed(command, "private") {
 			t.Fatalf("hiding a command disabled its private handler: %s", command)
 		}
 		for _, shownMenu := range botCommandMenus() {
-			if command == "add" && (shownMenu.Scope == "all_group_chats" || shownMenu.Scope == "all_chat_administrators") {
-				continue // Group /add submits the current group through its own role-checked handler.
-			}
 			for _, shown := range shownMenu.Commands {
 				if shown.Command == command {
 					t.Fatalf("hidden command remains visible: %s", command)
 				}
 			}
 		}
+	}
+	if !botCommandAllowed("add", "private") {
+		t.Fatal("private /add handler is disabled")
 	}
 	for _, command := range []string{"search", "discover", "help"} {
 		if !botCommandAllowed(command, "group") || !botCommandAllowed(command, "supergroup") {

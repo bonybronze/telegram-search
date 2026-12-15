@@ -120,7 +120,8 @@ func (a *App) catalogRoles() ([]Row, error) {
 				continue
 			}
 			m := str(v["resource"])
-			if m == "resources" && str(v["field"]) == "like_count" {
+			if (m == "resources" && str(v["field"]) == "like_count") ||
+				(m == "bot_security" && (str(v["field"]) == "search_limit" || str(v["field"]) == "group_limit")) {
 				continue
 			}
 			if f[m] == nil {

@@ -320,6 +320,16 @@ func (a *App) unbindTelegram(w http.ResponseWriter, r *http.Request, id *Identit
 	JSON(w, Row{"unbound": true})
 }
 func (a *App) promptTelegramAuth(ctx context.Context, chat int64, token string, from Row) error {
+	uid := integer(from["id"])
+	if chat <= 0 || chat != uid || boolean(from["is_bot"]) {
+		return catalogErr(403, "请在自己的私聊中确认网站登录。")
+	}
+	// Only authorization prompts use this bucket. Repeated /start auth_
+	// requests must not modify challenges or flood prompts without a bound,
+	// while ordinary /start and searches remain unrestricted.
+	if err := a.RateLimit("bot-auth-prompt:"+str(uid), 12, 300); err != nil {
+		return err
+	}
 	ch, e := one(a.DB, "SELECT * FROM ts_telegram_auth_challenges WHERE bot_hash=?", hash(token))
 	if e != nil {
 		return e
@@ -334,7 +344,6 @@ func (a *App) promptTelegramAuth(ctx context.Context, chat int64, token string, 
 	if integer(object(c["bot"])["id"]) != integer(ch["bot_id"]) {
 		return errors.New("机器人配置已变更")
 	}
-	uid := integer(from["id"])
 	res, e := a.DB.Exec("UPDATE ts_telegram_auth_challenges SET telegram_id=?,telegram_profile=? WHERE id=? AND status='pending' AND (telegram_id IS NULL OR telegram_id=?)", uid, encode(from), ch["id"], uid)
 	if e != nil {
 		return e

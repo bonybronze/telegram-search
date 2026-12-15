@@ -21,6 +21,7 @@ func TestTelegramAddReplyMySQL(t *testing.T) {
 		"https://t.me/reply_add_direct":      groupMarkup,
 		"https://t.me/reply_add_retry":       groupMarkup,
 		"https://t.me/reply_after_no_prompt": groupMarkup,
+		"https://t.me/reply_add_over_quota":  groupMarkup,
 	}
 	fetches := 0
 	a.HTTP = &http.Client{Transport: commerceFixtureTransport(func(r *http.Request) (*http.Response, error) {
@@ -181,5 +182,23 @@ func TestTelegramAddReplyMySQL(t *testing.T) {
 	t.Run("direct add command still works", func(t *testing.T) {
 		push("/add @reply_add_direct", nil, false)
 		assertSubmission("https://t.me/reply_add_direct", "group", "approved")
+	})
+
+	t.Run("private add ignores the website submission quota", func(t *testing.T) {
+		user, err := one(a.DB, "SELECT id FROM ts_users WHERE telegram_id=?", userID)
+		if err != nil || user == nil {
+			t.Fatalf("missing Telegram user: %v", err)
+		}
+		bucket := fmt.Sprintf("submission:%d", integer(user["id"]))
+		if _, err = a.DB.Exec(`INSERT INTO ts_rate_limits(bucket,hits,expires_at) VALUES(?,99,'2099-01-01 00:00:00')
+			ON DUPLICATE KEY UPDATE hits=99,expires_at='2099-01-01 00:00:00'`, bucket); err != nil {
+			t.Fatal(err)
+		}
+		push("/add @reply_add_over_quota", nil, false)
+		assertSubmission("https://t.me/reply_add_over_quota", "group", "approved")
+		row, err := one(a.DB, "SELECT hits FROM ts_rate_limits WHERE bucket=?", bucket)
+		if err != nil || integer(row["hits"]) != 99 {
+			t.Fatalf("bot submission consumed the website quota: %#v (%v)", row, err)
+		}
 	})
 }
