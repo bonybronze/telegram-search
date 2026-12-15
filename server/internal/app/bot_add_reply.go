@@ -6,11 +6,12 @@ import (
 	"strings"
 )
 
-const botAddPromptText = "提交 Telegram 资源\n\n请直接回复这条消息，只发一个 @用户名、t.me 公开链接或完整的私人邀请链接，不用再输入 /add。\n\n审核通过后，链接可能出现在公开搜索中；请仅提交你有权分享的邀请。"
+const botAddPromptLegacyText = "提交 Telegram 资源\n\n请直接回复这条消息，只发一个 @用户名、t.me 公开链接或完整的私人邀请链接，不用再输入 /add。\n\n审核通过后，链接可能出现在公开搜索中；请仅提交你有权分享的邀请。"
+const botAddPromptText = "提交 Telegram 资源\n\n请直接回复这条消息，每行一个链接，一次最多 20 条，不用再输入 /add。\n支持 @用户名、http/https 的 t.me 公开链接或完整的私人邀请链接，可以混合提交。\n\n示例：\n@idc118\nhttps://t.me/example_channel\n\n系统逐条识别、去重并返回汇总；审核通过后，链接可能出现在公开搜索中。请仅提交你有权分享的邀请。"
 
 func (a *App) botAddPrompt(ctx context.Context, chatID int64) error {
 	return a.botPanelText(ctx, chatID, botAddPromptText, Row{
-		"reply_markup": Row{"force_reply": true, "input_field_placeholder": "输入 @用户名 或 Telegram 链接"},
+		"reply_markup": Row{"force_reply": true, "input_field_placeholder": "每行一个 @用户名 或 Telegram 链接，最多 20 条"},
 	})
 }
 
@@ -20,7 +21,8 @@ func (a *App) botAddReply(ctx context.Context, m Row, botID, chatID int64, text 
 	prompt := object(m["reply_to_message"])
 	promptID := integer(prompt["message_id"])
 	author := object(prompt["from"])
-	if promptID <= 0 || botID <= 0 || integer(author["id"]) != botID || !boolean(author["is_bot"]) || str(prompt["text"]) != botAddPromptText {
+	if promptID <= 0 || botID <= 0 || integer(author["id"]) != botID || !boolean(author["is_bot"]) ||
+		(str(prompt["text"]) != botAddPromptText && str(prompt["text"]) != botAddPromptLegacyText) {
 		return false, nil
 	}
 	panel, err := one(a.DB, "SELECT message_id FROM ts_bot_chat_views WHERE bot_id=? AND chat_id=? AND view_key='panel'", botID, chatID)
@@ -28,13 +30,22 @@ func (a *App) botAddReply(ctx context.Context, m Row, botID, chatID int64, text 
 		return true, err
 	}
 	if integer(panel["message_id"]) != promptID {
+		// A summary delivery failure may replay a batch after its prompt was
+		// retired. Only this exact, previously registered input can resume.
+		started, err := a.botSubmissionBatchStarted(ctx, botID, chatID, integer(m["message_id"]))
+		if err != nil {
+			return true, err
+		}
+		if started {
+			return true, a.botSubmitInput(ctx, m, botID, chatID, text)
+		}
 		// An old invite reply must not fall through to search or wallet input.
 		return true, catalogErr(409, "这条收录提示已失效，请重新发送 /add 后回复新提示。")
 	}
 	if text == "" {
-		return true, catalogErr(422, "请回复收录提示，只发送一个 @用户名 或 Telegram 链接。")
+		return true, catalogErr(422, "请回复收录提示，每行发送一个 @用户名 或 Telegram 链接。")
 	}
-	return true, a.botSubmitLink(ctx, m, botID, chatID, text)
+	return true, a.botSubmitInput(ctx, m, botID, chatID, text)
 }
 
 func (a *App) botSubmitLink(ctx context.Context, m Row, botID, chatID int64, link string) error {

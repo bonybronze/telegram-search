@@ -352,6 +352,7 @@ func (a *App) RunBotUpdateQueue(ctx context.Context) {
 }
 
 func (a *App) cleanupBotUpdateQueue(ctx context.Context) {
+	_ = a.cleanupBotSubmissionBatches(ctx)
 	cutoff := time.Now().In(location).Add(-30 * 24 * time.Hour).Format("2006-01-02 15:04:05")
 	for i := 0; i < 5; i++ {
 		result, err := a.DB.ExecContext(ctx, `DELETE FROM ts_bot_update_queue

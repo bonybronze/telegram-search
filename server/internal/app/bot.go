@@ -223,8 +223,7 @@ func (a *App) handleUpdate(ctx context.Context, u, bot Row) error {
 			if arg == "" {
 				return a.botAddPrompt(ctx, chatID)
 			}
-			link, _, _ := strings.Cut(arg, "|") // Keep accepting legacy direct command syntax.
-			return a.botSubmitLink(ctx, m, botID, chatID, link)
+			return a.botSubmitInput(ctx, m, botID, chatID, arg)
 		case "search":
 			if arg == "" {
 				if chatID > 0 {

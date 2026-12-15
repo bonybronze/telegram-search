@@ -107,7 +107,7 @@ func (a *App) syncBotCommands(ctx context.Context) error {
 	return a.syncBotAdministratorRights(ctx)
 }
 
-const botAddHelp = "提交 Telegram 资源\n\n发送要收录的公开链接或私人邀请链接，系统会自动读取标题并识别类型。私人邀请仅供管理员审核，请只提交你有权分享的邀请。"
+const botAddHelp = "提交 Telegram 资源\n\n发送 /add 后回复收录提示，每行一个链接，一次最多 20 条；支持 @用户名、http/https 的 Telegram 公开链接及私人邀请混合提交。系统自动读取标题、人数并识别类型，逐条去重并汇总结果。私人邀请需管理员审核，请只提交你有权分享的邀请。"
 
 const botPrivateHelp = "私聊中直接发送关键词即可搜索全部资源，并按分类筛选结果。下方菜单可管理账户、提交记录、余额和广告。搜索结果按钮仅限本人操作，有效期 2 小时。"
 

@@ -595,6 +595,13 @@ func (a *App) catalogSubmit(ctx context.Context, userID int64, input Row, actor 
 // Approval eligibility and member counts come from the server-side preview,
 // never from the submission request body.
 func (a *App) persistCatalogSubmission(userID int64, input Row, actor int64, eligibleForAutoApproval bool, members int64) (Row, error) {
+	return a.persistCatalogSubmissionContext(context.Background(), userID, input, actor, eligibleForAutoApproval, members)
+}
+
+func (a *App) persistCatalogSubmissionContext(ctx context.Context, userID int64, input Row, actor int64, eligibleForAutoApproval bool, members int64) (Row, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	input = catalogMerge(input, Row{"members": nil})
 	if members > 0 {
 		input["members"] = members
@@ -664,6 +671,9 @@ func (a *App) persistCatalogSubmission(userID int64, input Row, actor int64, eli
 				return nil, err
 			}
 		}
-		return result, nil
+		if err := completeBotSubmissionItem(ctx, tx, result); err != nil {
+			return nil, err
+		}
+		return result, ctx.Err()
 	})
 }

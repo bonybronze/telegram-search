@@ -340,7 +340,7 @@ func (a *App) submitTelegramFields(ctx context.Context, userID int64, input Row,
 		}
 		switch {
 		case manual:
-			return a.persistCatalogSubmission(userID, input, 0, false, 0)
+			return a.persistCatalogSubmissionContext(ctx, userID, input, 0, false, 0)
 		case invite:
 			meta = Row{"title": "Telegram 私人邀请", "type": "other", "url": link}
 		case title != "":
@@ -352,7 +352,7 @@ func (a *App) submitTelegramFields(ctx context.Context, userID int64, input Row,
 		}
 	}
 	if manual && (!eligible || str(settings[settingSubmissionsAutoApprove]) != "1") {
-		return a.persistCatalogSubmission(userID, input, 0, false, telegramChatMembers(kind, meta))
+		return a.persistCatalogSubmissionContext(ctx, userID, input, 0, false, telegramChatMembers(kind, meta))
 	}
 	if title != "" {
 		meta["title"] = title
@@ -361,7 +361,7 @@ func (a *App) submitTelegramFields(ctx context.Context, userID int64, input Row,
 		meta["description"] = description
 	}
 	meta["category_id"] = input["category_id"]
-	return a.persistCatalogSubmission(userID, meta, 0, eligible, telegramChatMembers(str(meta["type"]), meta))
+	return a.persistCatalogSubmissionContext(ctx, userID, meta, 0, eligible, telegramChatMembers(str(meta["type"]), meta))
 }
 
 func telegramCountedChat(kind string) bool {
