@@ -62,13 +62,11 @@ func TestTelegramSubmitPublicAndPrivateLinks(t *testing.T) {
 	if receipt := str(send(24, "/add tg://join?invite="+code)["text"]); !strings.Contains(receipt, "请勿重复提交") || fetches != 2 {
 		t.Fatal("private aliases failed to deduplicate before contacting Telegram", receipt, fetches)
 	}
-	pending, err := one(f.a.DB, "SELECT id,status FROM ts_submissions WHERE user_id=? AND url=?", user, inviteLink)
-	if err != nil || str(pending["status"]) != "pending" {
-		t.Fatal("private invite bypassed review", err)
+	approved, err := one(f.a.DB, "SELECT id,status,type FROM ts_submissions WHERE user_id=? AND url=?", user, inviteLink)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err = f.a.catalogReview(Row{"status": "approved"}, integer(pending["id"]), 0); err != nil {
-		t.Fatal("administrator could not approve the private invite", err)
-	}
+	assertSubmissionAutoReview(t, a, approved, inviteLink, "other", "approved", user)
 	record, err := one(f.a.DB, "SELECT url,status FROM ts_resources WHERE owner_id=? AND url=?", user, inviteLink)
 	if err != nil || str(record["status"]) != "published" {
 		t.Fatal("approval did not publish the canonical invite URL", err)

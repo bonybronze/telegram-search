@@ -167,14 +167,17 @@ func TestBotGroupAddPrivateInviteAndMissingLinkMySQL(t *testing.T) {
 			if invite {
 				f.metadata["invite_link"] = "https://t.me/+GroupAdd_Private"
 			}
-			setSubmissionAutoReviewValue(t, f.a, settingSubmissionsAutoApprove, "1")
+			setSubmissionAutoReviewValue(t, f.a, settingSubmissionsAutoApprove, "0")
 			f.push(t, f.message(), false)
 			sent := f.sent(t)
+			var wantResources int64
 			if invite {
+				wantResources = 1
 				submission, err := one(f.a.DB, "SELECT * FROM ts_submissions")
-				if err != nil || submission == nil || str(submission["status"]) != "pending" || integer(submission["members"]) != 4321 {
-					t.Fatal("private group did not retain a counted pending application", submission, err)
+				if err != nil || submission == nil || str(submission["status"]) != "approved" || integer(submission["members"]) != 4321 {
+					t.Fatal("private group was not approved with its member count", submission, err)
 				}
+				assertCatalogMembers(t, rowForInvite(t, f.a, integer(submission["resource_id"])), 4321)
 				if str(submission["url"]) != "https://t.me/+GroupAdd_Private" ||
 					!strings.Contains(str(sent["text"]), "私人邀请链接（已隐藏）") ||
 					strings.Contains(encode(sent), "GroupAdd_Private") || sent["reply_parameters"] != nil ||
@@ -189,8 +192,8 @@ func TestBotGroupAddPrivateInviteAndMissingLinkMySQL(t *testing.T) {
 					t.Fatal("group without a usable link was submitted", n, err)
 				}
 			}
-			if n, err := cCount(f.a.DB, "SELECT COUNT(*) FROM ts_resources"); err != nil || n != 0 {
-				t.Fatal("private or missing-link group was published", n, err)
+			if n, err := cCount(f.a.DB, "SELECT COUNT(*) FROM ts_resources"); err != nil || n != wantResources {
+				t.Fatal("unexpected publication count", n, err)
 			}
 		})
 	}

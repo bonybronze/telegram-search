@@ -45,6 +45,7 @@ func TestCatalogScaleMigrationMySQL(t *testing.T) {
 		DROP INDEX idx_resource_status_id,DROP INDEX idx_resource_status_scope,
 		DROP INDEX idx_resource_status_created,DROP INDEX idx_resource_status_featured,
 		DROP INDEX idx_resource_featured_id,
+		DROP INDEX idx_resource_owner_scope,
 		DROP COLUMN is_post`); err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +122,7 @@ func TestCatalogScaleMigrationMySQL(t *testing.T) {
 		"idx_resource_status_created":  "status,created_at,id",
 		"idx_resource_status_featured": "status,featured,id",
 		"idx_resource_featured_id":     "featured,id",
+		"idx_resource_owner_scope":     "owner_id,is_post,id,type",
 	} {
 		row, err = one(db, `SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) AS columns_list
 			FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='ts_resources' AND index_name=?`, name)

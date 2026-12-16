@@ -10,6 +10,7 @@ import (
 // RunCommerce uses a dedicated MySQL connection for the advisory lock.
 // Every funds mutation is additionally protected by transactions and unique keys.
 func (a *App) RunCommerce(ctx context.Context) {
+	go a.RunAffiliateSettlement(ctx)
 	for {
 		if ctx.Err() != nil {
 			return

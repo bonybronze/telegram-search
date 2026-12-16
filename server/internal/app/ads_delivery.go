@@ -10,7 +10,7 @@ import (
 
 func (a *App) activateAd(job, order Row, message int64) error {
 	_, err := cTx(a, func(tx *sql.Tx) (Row, error) {
-		current, e := cOne(tx, "SELECT status FROM ts_ad_orders WHERE id=? FOR UPDATE", order["id"])
+		current, e := cOne(tx, "SELECT status,user_id,price FROM ts_ad_orders WHERE id=? FOR UPDATE", order["id"])
 		if e != nil {
 			return nil, e
 		}
@@ -22,7 +22,16 @@ func (a *App) activateAd(job, order Row, message int64) error {
 			return nil, e
 		}
 		_, e = tx.Exec("UPDATE ts_ad_orders SET status='active',starts_at=?,ends_at=? WHERE id=?", now(), cDate(time.Now().Add(time.Duration(integer(order["duration_days"]))*24*time.Hour)), order["id"])
-		return Row{}, e
+		if e != nil {
+			return nil, e
+		}
+		// External placements earn only after Telegram confirms the actual
+		// delivery and this transaction makes the order active. The event key
+		// is order-based, so manual recovery and worker retries remain idempotent.
+		if e = queueAffiliateAdCommission(tx, integer(current["user_id"]), integer(order["id"]), integer(current["price"])); e != nil {
+			return nil, e
+		}
+		return Row{}, nil
 	})
 	return err
 }

@@ -304,9 +304,26 @@ func (a *App) reviewAd(ctx context.Context, id int64, decision, note string, act
 			if _, e = walletPost(tx, integer(row["user_id"]), integer(row["price"]), "ad_refund", cBusinessKey("ad-refund", id), fmt.Sprintf("广告订单 #%d 退款", id)); e != nil {
 				return nil, e
 			}
+			if decision == "refund" {
+				// A commission may already have been queued or settled if this
+				// order was active before the refund. Reverse it in the same
+				// transaction as the buyer refund so the two balances cannot
+				// diverge.
+				if e = reverseAffiliateAdCommission(tx, id); e != nil {
+					return nil, e
+				}
+			}
 		}
 		if _, e = tx.Exec("UPDATE ts_ad_orders SET status=?,review_note=?,reviewer_id=?,starts_at=?,ends_at=? WHERE id=?", status, cText(note, 300), actor, starts, ends, id); e != nil {
 			return nil, e
+		}
+		if decision == "approve" && status == "active" {
+			// Non-Telegram ads activate immediately after approval. Queue the
+			// commission atomically with that transition; it never blocks the
+			// search path or credits the buyer's spendable wallet directly.
+			if e = queueAffiliateAdCommission(tx, integer(row["user_id"]), id, integer(row["price"])); e != nil {
+				return nil, e
+			}
 		}
 		if e = cAudit(tx, actor, "审核广告订单", fmt.Sprintf("订单 #%d，%s；%s", id, decision, cText(note, 150))); e != nil {
 			return nil, e

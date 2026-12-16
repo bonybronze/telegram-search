@@ -22,7 +22,7 @@ const props = withDefaults(
 const linkPlaceholder = computed(() =>
   props.model.type === "website"
     ? "https://example.com/"
-    : "https://t.me/username",
+    : "@WST178 或 https://t.me/WST178",
 );
 </script>
 <template>
@@ -59,9 +59,12 @@ const linkPlaceholder = computed(() =>
           model.type === "website"
             ? "支持公开的 http/https 网站地址；已收录或正在审核的链接不能重复提交。"
             : model.type === "auto"
-              ? "支持 @用户名、公开链接和私人邀请。系统根据 Telegram 预览识别类型。"
-              : "支持公开频道、群组、机器人或帖子链接。普通网址请选择「网站」类型。"
+              ? "支持 @用户名、公开链接和私人邀请链接。系统根据 Telegram 预览识别类型。"
+              : "支持频道、群组、机器人或帖子链接。普通网址请选择「网站」类型。"
         }}
+        <template v-if="!admin && model.type !== 'website'">
+          私人邀请链接的标题和简介以 Telegram 资料为准。
+        </template>
       </div></el-form-item
     >
     <div class="form-grid">

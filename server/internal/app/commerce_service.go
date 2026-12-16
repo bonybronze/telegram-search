@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -115,7 +116,9 @@ var commerceDefaults = Row{
 	"trc20_enabled": false, "receive_address": "", "offline_enabled": false,
 	"offline_instructions": "", "reward_enabled": false, "reward_amount": "0.010000",
 	"reward_daily_cap": "10.000000", "reward_user_cap": "1.000000",
-	"public_url": "http://127.0.0.1:8088",
+	"affiliate_enabled": false, "affiliate_search_reward": "0.000001",
+	"affiliate_ad_commission_bps": int64(3000),
+	"public_url":                  "http://127.0.0.1:8088",
 }
 
 func commerceConfig(db Queryer) (Row, error) {
@@ -146,7 +149,7 @@ func commerceConfig(db Queryer) (Row, error) {
 func (a *App) CommerceConfig() (Row, error) { return commerceConfig(a.DB) }
 
 func (a *App) saveCommerceConfig(input Row, actor int64) (Row, error) {
-	return cTx(a, func(tx *sql.Tx) (Row, error) {
+	result, err := cTx(a, func(tx *sql.Tx) (Row, error) {
 		stored, err := cOne(tx, "SELECT config,secret FROM ts_commerce_config WHERE id=1 FOR UPDATE")
 		if err != nil {
 			return nil, err
@@ -163,16 +166,21 @@ func (a *App) saveCommerceConfig(input Row, actor int64) (Row, error) {
 				values[k] = v
 			}
 		}
-		for _, k := range []string{"trc20_enabled", "offline_enabled", "reward_enabled"} {
+		for _, k := range []string{"trc20_enabled", "offline_enabled", "reward_enabled", "affiliate_enabled"} {
 			values[k] = boolean(values[k])
 		}
-		for _, k := range []string{"reward_amount", "reward_daily_cap", "reward_user_cap"} {
+		for _, k := range []string{"reward_amount", "reward_daily_cap", "reward_user_cap", "affiliate_search_reward"} {
 			amount, e := ParseMoney(values[k], false)
 			if e != nil {
 				return nil, e
 			}
 			values[k] = FormatMoney(amount)
 		}
+		commissionBPS, e := strconv.ParseInt(strings.TrimSpace(str(values["affiliate_ad_commission_bps"])), 10, 64)
+		if e != nil || commissionBPS < 0 || commissionBPS > 5000 {
+			return nil, cErr(422, "广告邀请佣金比例须为 0–5000 基点（0–50%）的整数。")
+		}
+		values["affiliate_ad_commission_bps"] = commissionBPS
 		address := strings.TrimSpace(str(values["receive_address"]))
 		if address != "" && !ValidTRONAddress(address) {
 			return nil, cErr(422, "TRC20 收款地址校验失败。")
@@ -220,6 +228,10 @@ func (a *App) saveCommerceConfig(input Row, actor int64) (Row, error) {
 		values["key_configured"] = secret != ""
 		return values, nil
 	})
+	if err == nil {
+		a.invalidateAffiliateSearchSettings()
+	}
+	return result, err
 }
 
 func (a *App) commerceSecret() (string, error) {

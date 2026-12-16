@@ -54,6 +54,7 @@ func botCommandMenus() []botCommandMenu {
 				commands = []botCommand{
 					{"start", "开始使用"},
 					{"add", "提交收录"},
+					{"my", "个人中心"},
 				}
 			}
 			if scope == "all_group_chats" || scope == "all_chat_administrators" {
@@ -82,7 +83,7 @@ func botCommandAllowed(command, chatType string) bool {
 	switch chatType {
 	case "private":
 		return command == "start" || slices.Contains([]string{
-			"search", "discover", "add", "account", "wallet", "recharge",
+			"search", "discover", "add", "my", "account", "wallet", "recharge",
 			"ads", "cancel", "login", "help",
 		}, command)
 	case "group", "supergroup":
@@ -107,7 +108,7 @@ func (a *App) syncBotCommands(ctx context.Context) error {
 	return a.syncBotAdministratorRights(ctx)
 }
 
-const botAddHelp = "提交 Telegram 资源\n\n发送 /add 后回复收录提示，每行一个链接，一次最多 20 条；支持 @用户名、http/https 的 Telegram 公开链接及私人邀请混合提交。系统自动读取标题、人数并识别类型，逐条去重并汇总结果。私人邀请需管理员审核，请只提交你有权分享的邀请。"
+const botAddHelp = "提交 Telegram 资源\n\n回复收录提示，每行一个链接，一次最多 20 条。支持 @用户名、Telegram 公开链接和私人邀请混合提交。系统自动读取标题、人数并识别类型，逐条去重并汇总结果。私人邀请链接免审收录，可在公开搜索中展示。请仅提交你有权公开分享的邀请。"
 
 const botPrivateHelp = "私聊中直接发送关键词即可搜索全部资源，并按分类筛选结果。下方菜单可管理账户、提交记录、余额和广告。搜索结果按钮仅限本人操作，有效期 2 小时。"
 

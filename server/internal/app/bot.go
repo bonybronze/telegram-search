@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strings"
@@ -49,6 +50,7 @@ func (a *App) handleUpdate(ctx context.Context, u, bot Row) error {
 	if len(m) == 0 {
 		return nil
 	}
+	m["_update_id"] = u["update_id"]
 	handled, e := a.GroupServiceMessage(ctx, catalogMerge(m, Row{"_update_id": u["update_id"]}), botID)
 	if e != nil || handled {
 		return e
@@ -200,13 +202,22 @@ func (a *App) handleUpdate(ctx context.Context, u, bot Row) error {
 			if chatID < 0 {
 				return a.sendText(ctx, chatID, botGroupHelp, replyContext(m))
 			}
+			if chatID > 0 && strings.HasPrefix(arg, "ref_") {
+				user, err := a.telegramUser(from)
+				if err != nil {
+					return err
+				}
+				if _, err = a.BindAffiliateInvite(integer(user["id"]), strings.TrimPrefix(arg, "ref_")); err != nil {
+					return err
+				}
+			}
 			return a.botStart(ctx, chatID, from)
 		case "help":
 			if chatID < 0 {
 				return a.sendText(ctx, chatID, botGroupHelp, replyContext(m))
 			}
 			return a.botPanelText(ctx, chatID, botPrivateHelp, nil)
-		case "account", "wallet", "ads", "recharge", "cancel", "login":
+		case "my", "account", "wallet", "ads", "recharge", "cancel", "login":
 			if chatID < 0 {
 				return nil
 			}
@@ -217,7 +228,7 @@ func (a *App) handleUpdate(ctx context.Context, u, bot Row) error {
 			if command == "login" {
 				return a.botWebsiteLogin(ctx, chatID, user)
 			}
-			view := map[string]string{"account": "home", "wallet": "resume", "ads": "ads", "recharge": "recharge", "cancel": "cancel"}[command]
+			view := map[string]string{"my": "personal", "account": "home", "wallet": "resume", "ads": "ads", "recharge": "recharge", "cancel": "cancel"}[command]
 			return a.openBotCommerce(ctx, chatID, user, botID, view)
 		case "add":
 			if arg == "" {
@@ -321,7 +332,56 @@ func (a *App) startSearch(ctx context.Context, m Row, keyword, typ string) error
 	}
 	a.retireBotPanel(ctx, botID, chat, integer(sent["message_id"]))
 	_, _ = a.Reward(integer(user["id"]), keyword, integer(res["total"]), "bot")
+	if keyword != "" && len(rowsOf(res["items"])) > 0 {
+		cfg, err := a.affiliateSearchSettings()
+		if err != nil {
+			log.Printf("affiliate configuration lookup failed: %v", err)
+			return nil
+		}
+		if !cfg.enabled || cfg.searchReward <= 0 {
+			return nil
+		}
+		eventKey := botAffiliateSearchEventKey(botID, m)
+		// A search can qualify both the searching user's direct inviter and
+		// the owner who invited the Bot into this group. Payees are part of
+		// the event key, so these independent rewards remain idempotent.
+		if err := a.queueAffiliateDirectSearchReward(integer(user["id"]), eventKey, cfg.searchReward); err != nil {
+			log.Printf("affiliate search reward enqueue failed: %v", err)
+		}
+		if chat < 0 {
+			// The group inviter is stored as a Telegram ID. Affiliate event rows
+			// reference the local user table, so resolve it through telegram_id.
+			group, lookupErr := one(a.DB, `SELECT g.inviter_id,u.id AS inviter_user_id
+				FROM ts_bot_groups g LEFT JOIN ts_users u ON u.telegram_id=g.inviter_id
+				WHERE g.bot_id=? AND g.chat_id=?`, botID, chat)
+			if lookupErr != nil {
+				log.Printf("affiliate group owner lookup failed: %v", lookupErr)
+			} else if group != nil && integer(group["inviter_id"]) > 0 {
+				inviterUserID := integer(group["inviter_user_id"])
+				if inviterUserID == 0 {
+					inviter, createErr := a.telegramUser(Row{"id": group["inviter_id"], "first_name": "Telegram 用户"})
+					if createErr == nil {
+						inviterUserID = integer(inviter["id"])
+					} else {
+						log.Printf("affiliate group owner resolution failed: %v", createErr)
+					}
+				}
+				if inviterUserID > 0 {
+					if err := a.queueAffiliateSearchRewardFor(integer(user["id"]), inviterUserID, eventKey, cfg.searchReward); err != nil {
+						log.Printf("affiliate group search reward enqueue failed: %v", err)
+					}
+				}
+			}
+		}
+	}
 	return nil
+}
+
+func botAffiliateSearchEventKey(botID int64, message Row) string {
+	if updateID := integer(message["_update_id"]); updateID > 0 {
+		return fmt.Sprintf("bot:%d:update:%d", botID, updateID)
+	}
+	return fmt.Sprintf("bot:%d:chat:%d:message:%d", botID, integer(object(message["chat"])["id"]), integer(message["message_id"]))
 }
 func rowsOf(v any) []Row {
 	if rows, ok := v.([]Row); ok {
@@ -699,7 +759,13 @@ func (a *App) menuCallback(ctx context.Context, cb Row) error {
 		}
 	}
 	switch action {
-	case "mine", "commerce":
+	case "mine":
+		credentials, err := a.botCredentials()
+		if err != nil {
+			return err
+		}
+		return a.openBotCommerce(ctx, chat, user, botCredentialID(credentials), "personal")
+	case "commerce":
 		return a.botCommerce(ctx, chat, user)
 	case "discover", "search":
 		keyword := ""

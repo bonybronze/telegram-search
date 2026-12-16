@@ -106,12 +106,16 @@ func TestTelegramAddReplyMySQL(t *testing.T) {
 		}
 	})
 
-	t.Run("confirmed public link auto approves, private invite does not", func(t *testing.T) {
+	t.Run("confirmed public link and private invite auto approve", func(t *testing.T) {
 		setSubmissionAutoReviewValue(t, a, settingSubmissionsAutoApprove, "1")
-		push("https://t.me/reply_add_channel", prompt(), false)
+		reply := prompt()
+		reply["text"] = botAddPromptLegacyText
+		push("https://t.me/reply_add_channel", reply, false)
 		assertSubmission("https://t.me/reply_add_channel", "channel", "approved")
-		push("t.me/+ReplyAdd_Invite", prompt(), false)
-		assertSubmission("https://t.me/+ReplyAdd_Invite", "group", "pending")
+		reply = prompt()
+		reply["text"] = botAddPromptLegacyBatchText
+		push("t.me/+ReplyAdd_Invite", reply, false)
+		assertSubmission("https://t.me/+ReplyAdd_Invite", "group", "approved")
 		if sent["reply_parameters"] != nil || strings.Contains(str(sent["text"]), "+ReplyAdd_Invite") {
 			t.Fatalf("private invite should not be quoted or repeated in the receipt: %#v", sent)
 		}

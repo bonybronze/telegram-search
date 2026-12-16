@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -90,6 +91,9 @@ func (a *App) RegisterCommerce() {
 		}
 		return Row{"balance": balance, "currency": "USDT", "reward_today": FormatMoney(today), "reward_total": FormatMoney(total), "active_ads": active, "config": public}, nil
 	})
+	a.commerceUser("GET /user/api/commerce/affiliate", false, func(_ http.ResponseWriter, _ *http.Request, i *Identity, _ Row) (any, error) {
+		return a.AffiliateSummary(i.ID)
+	})
 	a.commerceUser("GET /user/api/commerce/slots", false, func(_ http.ResponseWriter, _ *http.Request, _ *Identity, _ Row) (any, error) {
 		rows, err := query(a.DB, "SELECT id,name,kind,description,price,duration_days,capacity,enabled FROM ts_ad_slots ORDER BY id")
 		if err != nil {
@@ -154,15 +158,19 @@ func (a *App) RegisterCommerce() {
 		if err != nil {
 			return nil, err
 		}
+		// A search snapshot identifies one user query across pagination and
+		// retries. Queue once, only for a new first page with actual results.
+		count := int64(len(rowsOf(result["items"])))
+		if integer(result["page"]) == 1 && str(b["search_token"]) == "" &&
+			strings.TrimSpace(str(b["q"])) != "" && count > 0 {
+			if token := str(result["search_token"]); token != "" {
+				if err = a.QueueAffiliateSearchReward(i.ID, "web:"+token); err != nil {
+					log.Printf("affiliate search reward enqueue failed: %v", err)
+				}
+			}
+		}
 		var reward Row
 		if integer(result["page"]) <= 1 {
-			count := int64(0)
-			switch items := result["items"].(type) {
-			case []Row:
-				count = int64(len(items))
-			case []any:
-				count = int64(len(items))
-			}
 			reward, err = a.Reward(i.ID, str(b["q"]), count, "web")
 			if err != nil {
 				return nil, err

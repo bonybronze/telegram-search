@@ -68,7 +68,11 @@ func assertSubmissionAutoReview(t *testing.T, a *App, result Row, link, kind, wa
 		}
 		return 0
 	}
-	if resourceID <= 0 || submission["reviewed_at"] == nil || submission["reviewer_id"] != nil || str(submission["review_note"]) != "系统自动审核通过" {
+	reason := "系统自动审核通过"
+	if _, invite := telegramInviteURL(link); invite {
+		reason = "私人邀请链接免审自动收录"
+	}
+	if resourceID <= 0 || submission["reviewed_at"] == nil || submission["reviewer_id"] != nil || str(submission["review_note"]) != reason {
 		t.Fatalf("bad automatic review attribution: %#v", submission)
 	}
 	resource, err := catalogRecord(a.DB, "resources", resourceID, false)
@@ -113,7 +117,10 @@ func TestSubmissionAutoApprovalRulesMySQL(t *testing.T) {
 		prefix + "autoreview_unknown":      `<div class="tgme_page_title">类型待辨别</div>`,
 		prefix + "autoreview_unavailable":  `<title>Telegram</title>`,
 		prefix + "autoreview_manual_empty": `<title>Telegram</title>`,
-		prefix + "+AutoReview_Private":     groupMarkup,
+		prefix + "+AutoReview_Private":     strings.ReplaceAll(groupMarkup, groupTitle, "筷子监听技术交流群"),
+		prefix + "+AutoReview_Off":         channelMarkup,
+		prefix + "+AutoReview_Empty":       `<title>Telegram</title>`,
+		prefix + "+AutoReview_Admin":       groupMarkup,
 		prefix + "autoreview_media/9?embed=1&mode=tme": `<div class="tgme_widget_message" data-post="autoreview_media/9">
 			<div class="tgme_widget_message_video_player"></div>
 			<div class="tgme_widget_message_text">自动审核视频</div></div>`,
@@ -159,12 +166,43 @@ func TestSubmissionAutoApprovalRulesMySQL(t *testing.T) {
 		}
 	})
 
-	t.Run("private, custom, unverified and website submissions await review", func(t *testing.T) {
+	t.Run("private invitations publish with trusted metadata under either setting", func(t *testing.T) {
+		link := prefix + "+AutoReview_Private"
+		row := autoReviewResult(t, callPublish(Row{"url": link}), http.StatusOK)
+		id := assertSubmissionAutoReview(t, a, row, link, "group", "approved", publishUser)
+		assertCatalogMembers(t, rowForInvite(t, a, id), 18)
+		assertCatalogKeywordResultIDs(t, searchCatalogKeywords(t, a, Row{"q": "监听", "type": "group"}), id)
+
+		setSubmissionAutoReviewValue(t, a, settingSubmissionsAutoApprove, "0")
+		defer setSubmissionAutoReviewValue(t, a, settingSubmissionsAutoApprove, "1")
+		link = prefix + "+AutoReview_Off"
+		row = autoReviewResult(t, callPublish(Row{"url": "tg://join?invite=AutoReview_Off", "type": "other",
+			"title": "伪造标题", "description": "伪造简介", "members": 99999}), http.StatusOK)
+		id = assertSubmissionAutoReview(t, a, row, link, "channel", "approved", publishUser)
+		resource := rowForInvite(t, a, id)
+		assertCatalogMembers(t, resource, 24)
+		if str(resource["title"]) != channelTitle || str(resource["description"]) != "" {
+			t.Fatal("submitted fields replaced trusted preview", resource)
+		}
+		before := fetches.Load()
+		autoReviewResult(t, callPublish(Row{"url": prefix + "joinchat/AutoReview_Off"}), http.StatusConflict)
+		if fetches.Load() != before {
+			t.Fatal("private alias was fetched again")
+		}
+		link = prefix + "+AutoReview_Empty"
+		row = autoReviewResult(t, callPublish(Row{"url": link, "type": "group", "title": "伪造标题", "description": "伪造简介"}), http.StatusOK)
+		id = assertSubmissionAutoReview(t, a, row, link, "other", "approved", publishUser)
+		resource = rowForInvite(t, a, id)
+		if str(resource["title"]) != "Telegram 私人邀请" || str(resource["description"]) != "" {
+			t.Fatal("manual fields published without a preview", resource)
+		}
+	})
+
+	t.Run("custom, unverified and website submissions await review", func(t *testing.T) {
 		cases := []struct {
 			link, kind string
 			fields     Row
 		}{
-			{prefix + "+AutoReview_Private", "group", Row{}},
 			{prefix + "autoreview_unknown", "other", Row{}},
 			{prefix + "autoreview_unavailable", "other", Row{"title": "Telegram 无法确认的链接"}},
 			{prefix + "autoreview_conflict", "group", Row{"title": channelTitle, "type": "group"}},
@@ -188,6 +226,12 @@ func TestSubmissionAutoApprovalRulesMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertSubmissionAutoReview(t, a, result, link, "group", "pending", reviewUser)
+		link = prefix + "+AutoReview_Admin"
+		result, err = a.catalogSubmit(context.Background(), reviewUser, Row{"url": link, "title": "后台代录私人邀请", "type": "group"}, admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSubmissionAutoReview(t, a, result, link, "group", "pending", reviewUser)
 		assertSubmissionAutoReview(t, a, backlog, defaultLink, "group", "pending", publishUser)
 	})
 
@@ -201,11 +245,13 @@ func TestSubmissionAutoApprovalRulesMySQL(t *testing.T) {
 		before := fetches.Load()
 		setSubmissionAutoReviewValue(t, a, "submissions_enabled", "0")
 		autoReviewResult(t, callPublish(Row{"url": prefix + "autoreview_closed"}), http.StatusForbidden)
+		autoReviewResult(t, callPublish(Row{"url": prefix + "+AutoReview_Closed"}), http.StatusForbidden)
 		setSubmissionAutoReviewValue(t, a, "submissions_enabled", "1")
 		if err := catalogUpdate(a.DB, "users", publishUser, Row{"submission_allowed": 0}); err != nil {
 			t.Fatal(err)
 		}
 		autoReviewResult(t, callPublish(Row{"url": prefix + "autoreview_banned"}), http.StatusForbidden)
+		autoReviewResult(t, callPublish(Row{"url": prefix + "+AutoReview_Banned"}), http.StatusForbidden)
 		for i := 0; i < 10; i++ {
 			if err := a.limitCatalogSubmission(publishUser); err != nil {
 				break
@@ -215,10 +261,20 @@ func TestSubmissionAutoApprovalRulesMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		autoReviewResult(t, callPublish(Row{"url": prefix + "autoreview_quota"}), http.StatusTooManyRequests)
+		autoReviewResult(t, callPublish(Row{"url": prefix + "+AutoReview_Quota"}), http.StatusTooManyRequests)
 		if fetches.Load() != before {
 			t.Fatal("closed, banned or rate limited requests must not fetch previews")
 		}
 	})
+}
+
+func rowForInvite(t *testing.T, a *App, id int64) Row {
+	t.Helper()
+	resource, err := catalogRecord(a.DB, "resources", id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resource
 }
 
 func TestTelegramAddAutoApprovedReceiptMySQL(t *testing.T) {

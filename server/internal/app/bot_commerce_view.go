@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -58,22 +59,72 @@ func (a *App) botCommerceView(s Row) (string, [][]Row, error) {
 	title := func(icon, text string) string { return a.iconHTML(icon) + " <b>" + text + "</b>\n\n" }
 	rows := [][]Row{}
 	text := ""
+	if strings.HasPrefix(state, "personal_") {
+		return a.personalDetailView(s, p)
+	}
 	balance, err := a.WalletBalance(user)
 	if err != nil {
 		return "", nil, err
 	}
 	switch state {
+	case "personal":
+		return a.personalView(s, p, balance)
 	case "home":
 		text = title("user", "我的钱包") + "账户 ID：<code>" + str(telegramID) + "</code>\n可用余额：<b>" + balance + " USDT</b>\n\n充值、广告购买和账单查询，均可在这里完成。"
 		rows = append(rows,
 			[]Row{button("充值余额", "recharge", "plus"), button("购买广告", "slots", "star")},
 			[]Row{button("充值订单", "recharges1", "clock"), button("我的广告", "orders1", "star")},
 			[]Row{button("资金明细", "ledger1", "clock"), button("刷新余额", "refresh", "refresh")},
-			[]Row{button("我的提交记录", "submissions1", "file")})
+			[]Row{button("邀请赚钱", "affiliate", "star"), button("我的提交记录", "submissions1", "file")})
 		if len(ad) > 0 {
 			rows = append(rows, []Row{button("继续广告草稿", "resume", "edit"), button("清除草稿", "cancel", "close")})
 		}
-		rows = append(rows, a.homeRow())
+		rows = append(rows, []Row{button("个人中心", "my", "user")}, a.homeRow())
+	case "affiliate":
+		summary, e := a.AffiliateSummary(user)
+		if e != nil {
+			return "", nil, e
+		}
+		rate := str(summary["ad_commission_rate"])
+		if !strings.HasSuffix(rate, "%") {
+			rate += "%"
+		}
+		enabled := boolean(summary["enabled"])
+		rawInviteLink := str(summary["invite_link"])
+		text = title("star", "邀请赚钱")
+		if enabled {
+			text += "邀请好友使用「" + escape(summary["bot_name"]) + "」，可获得搜索奖励和广告佣金。\n\n"
+		} else {
+			text += "邀请收益暂未开启；现在可以分享链接并查看邀请人数，暂不产生搜索奖励或广告佣金。\n\n"
+		}
+		if rawInviteLink != "" {
+			text += a.iconHTML("link") + " <b>专属邀请链接</b>\n<code>" + escape(rawInviteLink) + "</code>\n\n"
+		} else {
+			text += a.iconHTML("link") + " <b>专属邀请链接</b>\n机器人用户名暂不可用，请稍后刷新或检查机器人配置。\n\n"
+		}
+		text += a.iconHTML("chart") + " <b>邀请数据</b>\n" +
+			"直接推荐人数：" + escape(str(summary["direct_invites"])) + "\n" +
+			"团队裂变人数：" + escape(str(summary["team_invites"])) + "\n\n"
+		if enabled {
+			text += a.iconHTML("search") + " <b>搜索奖励</b>\n" +
+				"将机器人加入群组并开启搜索，或通过专属链接邀请好友。群友或直属好友每次有效搜索，您可获得 <b>" +
+				escape(str(summary["search_reward"])) + " USDT</b>。同一次搜索给您计奖一次。\n\n" +
+				a.iconHTML("star") + " <b>广告奖励</b>\n" +
+				"直属好友购买的广告或赞助生效后，您可获得实付金额的 <b>" + escape(rate) + "</b>。退款时扣回相应佣金。团队人数仅用于统计。\n\n"
+		}
+		text += a.iconHTML("user") + " <b>收益账户</b>：" + escape(summary["display_name"]) + "（<code>" + str(telegramID) + "</code>）\n"
+		text += "已提现：" + escape(str(summary["withdrawn"])) + " USDT\n" +
+			"待入账：" + escape(str(summary["pending"])) + " USDT\n" +
+			"可用收益（暂不可提现）：" + escape(str(summary["available"])) + " USDT\n" +
+			"<i>提现申请功能暂未开放。</i>"
+		actions := []Row{button("刷新收益", "refresh", "refresh")}
+		if rawInviteLink != "" {
+			actions = append(actions, a.iconButton("link", Row{
+				"text": "分享邀请链接",
+				"url":  "https://t.me/share/url?url=" + url.QueryEscape(rawInviteLink) + "&text=" + url.QueryEscape("邀请你使用「"+str(summary["bot_name"])+"」"),
+			}))
+		}
+		rows = append(rows, actions)
 	case "recharge_methods":
 		cfg, e := a.CommerceConfig()
 		if e != nil {
@@ -315,13 +366,11 @@ func botSubmissionSummary(record Row) string {
 	}
 	name := strings.Join(strings.Fields(str(record["title"])), " ")
 	note := strings.Join(strings.Fields(str(record["review_note"])), " ")
-	if invite, private := telegramInviteURL(str(record["url"])); private {
-		const privateLabel = "私人邀请链接"
-		code := strings.TrimPrefix(invite, "https://t.me/+")
-		redact := strings.NewReplacer(str(record["url"]), privateLabel, invite, privateLabel, code, "[邀请码已隐藏]")
+	if _, private := telegramInviteURL(str(record["url"])); private {
+		redact := botSubmissionInviteRedactor(str(record["url"]))
 		name, note = redact.Replace(name), redact.Replace(note)
 		if name == "" {
-			name = privateLabel
+			name = "私人邀请链接"
 		}
 	}
 	text := "#" + str(record["id"]) + " <b>" + escape(clip(name, 55)) + "</b> · " + label + "\n" + str(record["created_at"])

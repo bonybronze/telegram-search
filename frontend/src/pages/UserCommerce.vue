@@ -25,12 +25,15 @@ const auth = useAuth(),
   route = useRoute(),
   router = useRouter();
 const summary = ref<any>(null),
+  affiliateSummary = ref<any>(null),
   slots = ref<any[]>([]),
   rows = ref<any[]>([]),
   total = ref(0),
   page = ref(1);
 const tab = ref(
-  ["marketing", "recharges", "ads", "ledger"].includes(String(route.query.tab))
+  ["marketing", "affiliate", "recharges", "ads", "ledger"].includes(
+    String(route.query.tab),
+  )
     ? String(route.query.tab)
     : "marketing",
 );
@@ -57,11 +60,18 @@ const ad = reactive({
   request_key: "",
 });
 const config = computed(() => summary.value?.config || {});
+const affiliateEnabled = computed(
+  () =>
+    affiliateSummary.value?.enabled === true ||
+    affiliateSummary.value?.enabled === 1 ||
+    affiliateSummary.value?.enabled === "1",
+);
 const canRecharge = computed(
   () => config.value.trc20_enabled || config.value.offline_enabled,
 );
 const tabNames: Record<string, string> = {
   marketing: "营销中心",
+  affiliate: "邀请赚钱",
   recharges: "充值订单",
   ads: "我的广告",
   ledger: "历史账单",
@@ -88,18 +98,22 @@ async function load() {
   loading.value = true;
   error.value = "";
   try {
-    const [s, catalog, list] = await Promise.all([
+    const [s, catalog, list, referral] = await Promise.all([
       api("/user/api/commerce/summary"),
       api("/user/api/commerce/slots"),
-      tab.value === "marketing"
+      tab.value === "marketing" || tab.value === "affiliate"
         ? Promise.resolve({ items: [], total: 0 })
         : api(`/user/api/commerce/records/${tab.value}?page=${page.value}`),
+      tab.value === "affiliate"
+        ? api("/user/api/commerce/affiliate")
+        : Promise.resolve(null),
     ]);
     if (id !== generation) return;
     summary.value = s;
     slots.value = catalog.items;
     rows.value = list.items;
     total.value = list.total;
+    affiliateSummary.value = referral;
   } catch (e) {
     if (id === generation) error.value = (e as Error).message;
   } finally {
@@ -201,6 +215,26 @@ async function copy(text: string) {
   } catch {
     ElMessage.error("复制失败，请手动选中文字复制");
   }
+}
+async function shareInvite() {
+  const url = String(affiliateSummary.value?.invite_link || "");
+  if (!url) {
+    ElMessage.warning("邀请链接暂不可用，请稍后刷新");
+    return;
+  }
+  if (navigator.share) {
+    try {
+      await navigator.share({
+        title: "邀请好友一起搜索",
+        text: "使用我的专属链接加入，一起发现 Telegram 资源。",
+        url,
+      });
+      return;
+    } catch (e) {
+      if ((e as Error).name === "AbortError") return;
+    }
+  }
+  await copy(url);
 }
 async function logout() {
   try {
@@ -324,6 +358,116 @@ async function logout() {
         <div class="commerce-note">
           <IosIcon name="info" />品牌展示为本站广告服务，不代表 Telegram
           官方认证。自然搜索结果不受广告订单影响。
+        </div>
+      </section>
+      <section v-else-if="tab === 'affiliate'" class="affiliate-page">
+        <div class="affiliate-hero panel">
+          <div class="affiliate-hero-copy">
+            <span class="eyebrow">SHARE · SEARCH · EARN</span>
+            <h2>{{ affiliateEnabled ? "邀请好友，分享推广收益" : "邀请好友，查看推广数据" }}</h2>
+            <p v-if="affiliateEnabled">
+              直接邀请的好友产生有效搜索或购买广告时，按对应规则结算奖励。团队人数用于统计，不产生多层佣金。
+            </p>
+            <p v-else>
+              你可以分享专属链接并查看邀请人数；邀请收益目前尚未开启，暂不产生搜索奖励或广告佣金。
+            </p>
+          </div>
+          <span class="affiliate-hero-icon"><IosIcon name="link" /></span>
+        </div>
+        <div
+          v-if="affiliateSummary && !affiliateEnabled"
+          class="affiliate-disabled-note panel"
+        >
+          <IosIcon name="warning" />
+          <div>
+            <strong>邀请收益暂未开启</strong>
+            <p>
+              当前仅展示邀请人数统计，搜索奖励和广告推广佣金不会计入。后台启用后，奖励仅归属直接邀请人；团队裂变人数只作统计，不参与多层分佣。
+            </p>
+          </div>
+        </div>
+        <div v-if="affiliateSummary" class="affiliate-link-card panel">
+          <div class="affiliate-link-copy">
+            <span class="stat-label">你的专属邀请链接</span>
+            <code v-if="affiliateSummary.invite_link">{{
+              affiliateSummary.invite_link
+            }}</code>
+            <span v-else class="muted"
+              >机器人用户名暂不可用，请稍后刷新或检查机器人配置。</span
+            >
+          </div>
+          <div v-if="affiliateSummary.invite_link" class="affiliate-actions">
+            <el-button type="primary" :icon="Promotion" @click="shareInvite"
+              >分享邀请</el-button
+            >
+            <el-button @click="copy(String(affiliateSummary.invite_link || ''))"
+              >复制链接</el-button
+            >
+          </div>
+        </div>
+        <el-skeleton v-else :rows="2" animated />
+        <div v-if="affiliateSummary" class="affiliate-metrics">
+          <article class="panel affiliate-metric">
+            <span><IosIcon name="user" />直接推荐人数</span>
+            <strong>{{ affiliateSummary.direct_invites ?? 0 }}</strong>
+            <small>通过你的专属链接直接加入</small>
+          </article>
+          <article class="panel affiliate-metric">
+            <span><IosIcon name="group" />团队裂变人数</span>
+            <strong>{{ affiliateSummary.team_invites ?? 0 }}</strong>
+            <small>直接推荐用户带来的后续邀请</small>
+          </article>
+          <article class="panel affiliate-metric">
+            <span><IosIcon name="chart" />可用收益</span>
+            <strong>
+              {{ affiliateSummary.available ?? "0.000000" }}
+              <small>USDT</small>
+            </strong>
+            <small>提现申请功能暂未开放</small>
+          </article>
+        </div>
+        <div v-if="affiliateSummary && affiliateEnabled" class="affiliate-detail-grid">
+          <article class="panel affiliate-earning-card">
+            <div class="affiliate-card-icon"><IosIcon name="search" /></div>
+            <div>
+              <h3>搜索奖励</h3>
+              <p>
+                你直接邀请的好友产生有效搜索，或任何人在你邀请机器人加入并开启搜索的群中搜索命中资源时，你可获得
+                <b>{{ affiliateSummary.search_reward ?? "0.000001" }} USDT</b>。
+              </p>
+            </div>
+          </article>
+          <article class="panel affiliate-earning-card">
+            <div class="affiliate-card-icon cyan"><IosIcon name="star" /></div>
+            <div>
+              <h3>广告推广佣金</h3>
+              <p>
+                仅当你的直属邀请用户购买广告位或赞助后，你可获得该笔费用的
+                <b>{{ affiliateSummary.ad_commission_rate ?? "30%" }}</b>。
+              </p>
+            </div>
+          </article>
+        </div>
+        <div v-if="affiliateSummary" class="affiliate-balance-row panel">
+          <div>
+            <span class="stat-label">收益结算</span>
+            <p v-if="affiliateEnabled">
+              搜索奖励与直属邀请广告佣金会汇总到收益账户；团队裂变仅用于人数统计。
+            </p>
+            <p v-else>
+              邀请收益未开启；此处保留展示账户中已有的邀请收益记录。
+            </p>
+          </div>
+          <div class="affiliate-balance-values">
+            <span
+              >待入账
+              <b>{{ affiliateSummary.pending ?? "0.000000" }} USDT</b></span
+            >
+            <span
+              >已提现
+              <b>{{ affiliateSummary.withdrawn ?? "0.000000" }} USDT</b></span
+            >
+          </div>
         </div>
       </section>
       <section v-else class="panel commerce-records">
@@ -635,3 +779,255 @@ async function logout() {
     </el-drawer>
   </div>
 </template>
+
+<style scoped>
+.affiliate-page {
+  display: grid;
+  gap: 22px;
+}
+.affiliate-hero,
+.affiliate-link-card,
+.affiliate-metric,
+.affiliate-earning-card,
+.affiliate-balance-row {
+  margin: 0;
+  border-radius: 17px;
+}
+.affiliate-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 184px;
+  padding: 30px 36px;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 90% 20%, #a8c9ff42, transparent 28%),
+    linear-gradient(115deg, #f4f8ff 0%, #fff 72%);
+  border-color: #e3ebf8;
+}
+.affiliate-hero-copy {
+  max-width: 720px;
+}
+.affiliate-hero-copy .eyebrow {
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+}
+.affiliate-hero h2 {
+  margin: 12px 0 8px;
+  color: var(--deep);
+  font-size: clamp(22px, 3vw, 30px);
+}
+.affiliate-hero p,
+.affiliate-balance-row p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.8;
+}
+.affiliate-disabled-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 0;
+  padding: 18px 22px;
+  border-color: #f0dfb4;
+  background: #fffaf0;
+  color: #a46c08;
+}
+.affiliate-disabled-note :deep(.tg-ios-icon) {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+}
+.affiliate-disabled-note strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 14px;
+}
+.affiliate-disabled-note p {
+  margin: 0;
+  color: #806a42;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.affiliate-hero-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 84px;
+  width: 84px;
+  height: 84px;
+  border: 1px solid #dbe7fb;
+  border-radius: 24px;
+  color: var(--primary);
+  background: #ffffffb8;
+  font-size: 38px;
+  box-shadow: 0 14px 36px #4774bf12;
+}
+.affiliate-link-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 22px 26px;
+}
+.affiliate-link-copy {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+.affiliate-link-copy code {
+  color: var(--deep);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.affiliate-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 10px;
+}
+.affiliate-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+}
+.affiliate-metric {
+  display: grid;
+  gap: 9px;
+  padding: 23px 25px;
+}
+.affiliate-metric > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.affiliate-metric > span :deep(.tg-ios-icon) {
+  color: var(--primary);
+}
+.affiliate-metric > strong {
+  color: var(--deep);
+  font-size: clamp(24px, 2.3vw, 32px);
+  font-weight: 650;
+  letter-spacing: -0.5px;
+  overflow-wrap: anywhere;
+}
+.affiliate-metric > strong small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.affiliate-metric > small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.affiliate-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+.affiliate-earning-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 24px;
+}
+.affiliate-card-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 46px;
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  font-size: 23px;
+}
+.affiliate-card-icon.cyan {
+  color: var(--cyan);
+  background: var(--cyan-soft);
+}
+.affiliate-earning-card h3 {
+  margin: 2px 0 8px;
+  color: var(--deep);
+  font-size: 16px;
+}
+.affiliate-earning-card p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.8;
+}
+.affiliate-earning-card b {
+  color: var(--primary);
+  font-weight: 650;
+}
+.affiliate-balance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 20px 25px;
+}
+.affiliate-balance-row .stat-label {
+  margin-bottom: 5px;
+  color: var(--deep);
+  font-weight: 600;
+}
+.affiliate-balance-values {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px 24px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.affiliate-balance-values b {
+  margin-left: 6px;
+  color: var(--deep);
+  font-weight: 600;
+}
+@media (max-width: 760px) {
+  .affiliate-hero,
+  .affiliate-link-card,
+  .affiliate-balance-row,
+  .affiliate-disabled-note {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .affiliate-hero {
+    padding: 24px;
+  }
+  .affiliate-hero-icon {
+    display: none;
+  }
+  .affiliate-link-card {
+    padding: 20px;
+  }
+  .affiliate-actions {
+    width: 100%;
+  }
+  .affiliate-actions :deep(.el-button) {
+    flex: 1;
+    min-height: 42px;
+    margin: 0;
+  }
+  .affiliate-metrics,
+  .affiliate-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .affiliate-metric,
+  .affiliate-earning-card {
+    padding: 20px;
+  }
+  .affiliate-balance-values {
+    justify-content: flex-start;
+  }
+}
+</style>

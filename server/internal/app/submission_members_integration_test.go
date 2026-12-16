@@ -124,12 +124,13 @@ func TestSubmissionTelegramMembersMySQL(t *testing.T) {
 		assertCatalogMembers(t, get(t, "resources", integer(row["resource_id"])), 8194)
 	})
 
-	t.Run("private invite receives available count but remains pending", func(t *testing.T) {
+	t.Run("private invite publishes with available count", func(t *testing.T) {
 		row := submit(t, invitationURL)
-		if str(row["type"]) != "group" || str(row["status"]) != "pending" || row["resource_id"] != nil {
-			t.Fatalf("private invite must remain pending: %#v", row)
+		if str(row["type"]) != "group" || str(row["status"]) != "approved" || integer(row["resource_id"]) <= 0 {
+			t.Fatalf("private invite was not approved: %#v", row)
 		}
 		assertCatalogMembers(t, row, 6031)
+		assertCatalogMembers(t, get(t, "resources", integer(row["resource_id"])), 6031)
 	})
 
 	t.Run("explicit web channel fetches subscribers with automatic approval off", func(t *testing.T) {

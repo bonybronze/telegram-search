@@ -150,7 +150,7 @@ func (a *App) ImportResources(ctx context.Context, path, source string, apply bo
 		_, invite := telegramInviteURL(str(row["url"]))
 		if invite || importInvitePattern.MatchString(strings.TrimSpace(str(row["url"]))) {
 			entry["status"] = "unsupported_invite"
-			entry["reason"] = "邀请链接请使用收录申请，由管理员审核。"
+			entry["reason"] = "邀请链接请通过收录申请提交。"
 			continue
 		}
 		if row["type"] == nil {

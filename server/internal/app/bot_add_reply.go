@@ -6,12 +6,20 @@ import (
 	"strings"
 )
 
+// Telegram returns the original text when replying to a pre-upgrade prompt.
 const botAddPromptLegacyText = "提交 Telegram 资源\n\n请直接回复这条消息，只发一个 @用户名、t.me 公开链接或完整的私人邀请链接，不用再输入 /add。\n\n审核通过后，链接可能出现在公开搜索中；请仅提交你有权分享的邀请。"
-const botAddPromptText = "提交 Telegram 资源\n\n请直接回复这条消息，每行一个链接，一次最多 20 条，不用再输入 /add。\n支持 @用户名、http/https 的 t.me 公开链接或完整的私人邀请链接，可以混合提交。\n\n示例：\n@idc118\nhttps://t.me/example_channel\n\n系统逐条识别、去重并返回汇总；审核通过后，链接可能出现在公开搜索中。请仅提交你有权分享的邀请。"
+const botAddPromptIntro = "提交 Telegram 资源\n\n请直接回复这条消息，每行一个链接，一次最多 20 条，不用再输入 /add。\n支持 @用户名、http/https 的 t.me 公开链接或完整的私人邀请链接，可以混合提交。\n\n"
+const botAddPromptNotice = "系统会逐条识别、去重并返回汇总。私人邀请链接免审收录，可在公开搜索中展示。请仅提交你有权公开分享的邀请。"
+const botAddPromptText = botAddPromptIntro + "示例（任选一种）：\n@WST178\nhttps://t.me/WST178\n\n" + botAddPromptNotice
+
+// Old Telegram messages retain their original examples when quoted.
+const botAddLegacyIntro = botAddPromptIntro + "示例：\n@idc118\nhttps://t.me/example_channel\n\n"
+const botAddPromptLegacyBatchText = botAddLegacyIntro + "系统逐条识别、去重并返回汇总；审核通过后，链接可能出现在公开搜索中。请仅提交你有权分享的邀请。"
+const botAddPromptPreviousText = botAddLegacyIntro + botAddPromptNotice
 
 func (a *App) botAddPrompt(ctx context.Context, chatID int64) error {
 	return a.botPanelText(ctx, chatID, botAddPromptText, Row{
-		"reply_markup": Row{"force_reply": true, "input_field_placeholder": "每行一个 @用户名 或 Telegram 链接，最多 20 条"},
+		"reply_markup": Row{"force_reply": true, "input_field_placeholder": "每行一个，如 @WST178 或 https://t.me/WST178"},
 	})
 }
 
@@ -21,8 +29,12 @@ func (a *App) botAddReply(ctx context.Context, m Row, botID, chatID int64, text 
 	prompt := object(m["reply_to_message"])
 	promptID := integer(prompt["message_id"])
 	author := object(prompt["from"])
-	if promptID <= 0 || botID <= 0 || integer(author["id"]) != botID || !boolean(author["is_bot"]) ||
-		(str(prompt["text"]) != botAddPromptText && str(prompt["text"]) != botAddPromptLegacyText) {
+	if promptID <= 0 || botID <= 0 || integer(author["id"]) != botID || !boolean(author["is_bot"]) {
+		return false, nil
+	}
+	switch str(prompt["text"]) {
+	case botAddPromptText, botAddPromptPreviousText, botAddPromptLegacyText, botAddPromptLegacyBatchText:
+	default:
 		return false, nil
 	}
 	panel, err := one(a.DB, "SELECT message_id FROM ts_bot_chat_views WHERE bot_id=? AND chat_id=? AND view_key='panel'", botID, chatID)
@@ -119,6 +131,7 @@ func botSubmissionReceipt(row Row, invite bool, icons Row, custom bool) string {
 	}
 	link := "—"
 	if invite {
+		title = botSubmissionInviteRedactor(str(row["url"])).Replace(title)
 		link = "私人邀请链接（已隐藏）"
 	} else if url := escape(row["url"]); url != "" {
 		link = `<a href="` + url + `">` + url + `</a>`
@@ -126,6 +139,9 @@ func botSubmissionReceipt(row Row, invite bool, icons Row, custom bool) string {
 	statusIcon, status, recordHint := "clock", "<b>待审核</b>", "查看进度"
 	if str(row["status"]) == "approved" {
 		statusIcon, status, recordHint = "check", "<b>已收录</b>（自动审核通过）", "查看详情"
+		if invite {
+			status = "<b>已收录</b>（私人邀请免审）"
+		}
 	}
 	lines := []string{
 		line("submit", "<b>收录申请</b> <code>#"+escape(row["id"])+"</code>"),
@@ -138,7 +154,21 @@ func botSubmissionReceipt(row Row, invite bool, icons Row, custom bool) string {
 		line("file", "在「我的 → 我的提交记录」"+recordHint+"。"),
 	}
 	if invite {
-		lines = append(lines, "审核通过后，邀请链接可出现在公开搜索中。")
+		disclosure := "邀请链接可出现在公开搜索中。"
+		if str(row["status"]) != "approved" {
+			disclosure = "审核通过后，" + disclosure
+		}
+		lines = append(lines, disclosure)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func botSubmissionInviteRedactor(raw string) *strings.Replacer {
+	invite, ok := telegramInviteURL(raw)
+	if !ok {
+		return strings.NewReplacer()
+	}
+	const label = "私人邀请链接"
+	code := strings.TrimPrefix(invite, "https://t.me/+")
+	return strings.NewReplacer(raw, label, invite, label, code, "[邀请码已隐藏]")
 }

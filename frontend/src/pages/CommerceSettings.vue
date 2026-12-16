@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -12,6 +12,12 @@ const auth = useAuth(),
   error = ref("");
 const read = (field: string) => auth.readField("commerce_settings", field);
 const write = (field: string) => auth.writeField("commerce_settings", field);
+const affiliateCommissionPercent = computed({
+  get: () => Number(form.affiliate_ad_commission_bps ?? 3000) / 100,
+  set: (value: number | undefined) => {
+    form.affiliate_ad_commission_bps = Math.round(Number(value ?? 0) * 100);
+  },
+});
 async function load() {
   loading.value = true;
   error.value = "";
@@ -192,6 +198,52 @@ onMounted(load);
       <p class="field-help">
         同一用户每天最多奖励一次。无结果、发现资源、翻页和开放 API
         不参与。设置默认关闭，启用前请确认预算。
+      </p>
+    </section>
+    <section class="panel">
+      <div class="commerce-section-heading">
+        <div>
+          <h2>邀请收益</h2>
+          <p class="muted">
+            设置直接邀请用户带来的搜索奖励与广告佣金；收益开关默认关闭。
+          </p>
+        </div>
+        <el-switch
+          v-if="read('affiliate_enabled')"
+          v-model="form.affiliate_enabled"
+          :disabled="!write('affiliate_enabled')"
+          active-text="启用"
+        />
+      </div>
+      <div class="commerce-form-grid">
+        <el-form-item
+          v-if="read('affiliate_search_reward')"
+          label="每次有效搜索奖励 / USDT"
+        >
+          <el-input
+            v-model="form.affiliate_search_reward"
+            inputmode="decimal"
+            :disabled="!write('affiliate_search_reward')"
+          />
+        </el-form-item>
+        <el-form-item
+          v-if="read('affiliate_ad_commission_bps')"
+          label="广告与赞助佣金比例 / %"
+        >
+          <el-input-number
+            v-model="affiliateCommissionPercent"
+            :min="0"
+            :max="50"
+            :step="1"
+            :precision="2"
+            :disabled="!write('affiliate_ad_commission_bps')"
+            controls-position="right"
+          />
+        </el-form-item>
+      </div>
+      <p class="field-help">
+        搜索奖励按每次有效搜索计，广告佣金上限为
+        50%。邀请归属、收益入账与团队层级规则由收益结算流程控制。
       </p>
     </section>
     <section v-if="read('public_url')" class="panel">

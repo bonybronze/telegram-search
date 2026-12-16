@@ -34,6 +34,7 @@ func ensureCatalogScaleSchema(ctx context.Context, conn *sql.Conn) error {
 		{"idx_resource_status_created", "status,created_at,id"},
 		{"idx_resource_status_featured", "status,featured,id"},
 		{"idx_resource_featured_id", "featured,id"},
+		{"idx_resource_owner_scope", "owner_id,is_post,id,type"},
 	}
 	for _, index := range indexes {
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics

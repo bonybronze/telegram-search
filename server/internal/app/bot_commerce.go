@@ -82,7 +82,14 @@ func (a *App) openBotCommerce(ctx context.Context, chat int64, user Row, botID i
 			}
 		}
 		p := decode(str(s["payload"]))
+		// /wallet resumes existing checkout drafts, but never an old personal panel.
+		if strings.HasPrefix(str(s["state"]), "personal") {
+			s["state"] = "home"
+		}
 		switch view {
+		case "personal":
+			s["state"] = "personal"
+			delete(p, "personal")
 		case "recharge":
 			s["state"] = "recharge_methods"
 		case "ads":
@@ -157,6 +164,9 @@ func (a *App) botCommerceFeedback(ctx context.Context, chat int64, err error) er
 
 func (a *App) botCommerceAction(ctx context.Context, s, p Row, action string) error {
 	user, state := integer(s["user_id"]), str(s["state"])
+	if strings.HasPrefix(action, "my") {
+		return a.personalAction(ctx, s, p, action)
+	}
 	ad, recharge := object(p["ad"]), object(p["recharge"])
 	switch action {
 	case "home":
@@ -179,6 +189,8 @@ func (a *App) botCommerceAction(ctx context.Context, s, p Row, action string) er
 		// The view always reloads authoritative balances and order statuses.
 	case "recharge":
 		s["state"] = "recharge_methods"
+	case "affiliate":
+		s["state"] = "affiliate"
 	case "trc", "offline":
 		if state != "recharge_methods" {
 			return cErr(409, "请先选择充值方式。")

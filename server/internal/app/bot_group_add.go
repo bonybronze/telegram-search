@@ -82,11 +82,10 @@ func (a *App) botAddCurrentGroup(ctx context.Context, message Row, botID int64, 
 	if err := metadataCtx.Err(); err != nil {
 		return catalogErr(502, "读取群资料超时，请稍后重试。")
 	}
-	_, invite := telegramInviteURL(link)
-	row, err := a.persistCatalogSubmission(integer(user["id"]), Row{
+	row, err := a.persistCatalogSubmissionContext(ctx, integer(user["id"]), Row{
 		"url": link, "type": "group", "title": clip(title, 180),
 		"description": clip(strings.TrimSpace(str(current["description"])), 5000),
-	}, 0, !invite, members)
+	}, 0, true, members)
 	if err != nil {
 		return err
 	}

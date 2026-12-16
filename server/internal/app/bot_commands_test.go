@@ -51,8 +51,8 @@ func TestBotCommandMenusSeparateChatRoles(t *testing.T) {
 					t.Fatalf("incorrect Telegram group scope %q: %#v", scopeKey, commands)
 				}
 			} else if scope == "all_private_chats" {
-				if len(commands) != 2 || commands["start"] != "开始使用" || commands["add"] != "提交收录" {
-					t.Fatalf("private command scope must expose /add: %#v", commands)
+				if len(commands) != 3 || commands["start"] != "开始使用" || commands["add"] != "提交收录" || commands["my"] != "个人中心" {
+					t.Fatalf("incorrect private command scope: %#v", commands)
 				}
 			} else if len(commands) != 1 || commands["start"] != "开始使用" {
 				t.Fatalf("Telegram default scope must show only /start: %#v", commands)
@@ -183,7 +183,7 @@ func TestBotCommandSynchronizationRetriesAdministratorRights(t *testing.T) {
 
 func TestBotCommandServerChatBoundary(t *testing.T) {
 	for _, kind := range []string{"group", "supergroup"} {
-		for _, command := range []string{"add", "update", "bd", "account", "wallet", "recharge", "cancel", "login", "groupsettings"} {
+		for _, command := range []string{"add", "update", "bd", "my", "account", "wallet", "recharge", "cancel", "login", "groupsettings"} {
 			if botCommandAllowed(command, kind) {
 				t.Fatal("private or role-checked command accepted by the ordinary group dispatcher", command, kind)
 			}
@@ -199,7 +199,7 @@ func TestBotCommandServerChatBoundary(t *testing.T) {
 			t.Fatal("private chat did not distinguish advertising purchases from group settings", command.Command)
 		}
 	}
-	for _, command := range []string{"account", "wallet", "recharge", "ads", "cancel", "login", "add", "search", "discover", "help", "start"} {
+	for _, command := range []string{"my", "account", "wallet", "recharge", "ads", "cancel", "login", "add", "search", "discover", "help", "start"} {
 		if !botCommandAllowed(command, "private") {
 			t.Fatal("hidden private command handler was disabled", command)
 		}

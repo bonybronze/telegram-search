@@ -59,7 +59,7 @@ async function submit() {
     const submission = label ? `「${label}」资源` : "资源";
     ElMessage.success(
       result.status === "approved"
-        ? `${submission}已自动通过审核并发布`
+        ? `${submission}已发布，可公开搜索`
         : `${submission}已提交，等待管理员审核`,
     );
     tab.value = "submissions";
@@ -201,7 +201,8 @@ async function logout() {
       class="form-drawer"
       :close-on-click-modal="false"
       ><p class="drawer-intro">
-        提交后可在「我的提交」查看审核状态。通过后，资源会出现在网站和机器人搜索中。
+        新提交的 Telegram 私人邀请链接免审发布，任何人都能通过网站或机器人搜到。
+        请只提交你有权公开分享的邀请。提交后可在「我的提交」查看收录状态。
       </p>
       <div v-if="errorForm" class="form-alert" role="alert">
         {{ errorForm }}

@@ -185,13 +185,13 @@ func TestBotAddBatchMySQLReplyPrivateInvitesRemainHidden(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.assertRecord(public, "group", "approved")
-	privateRecord := f.assertRecord(invite, "group", "pending")
+	privateRecord := f.assertRecord(invite, "group", "approved")
 	if !strings.Contains(str(privateRecord["title"]), "Batch_Private001") {
 		t.Fatal("fixture did not retain the invitation code in its private title")
 	}
 	params := f.summary()
 	text := str(params["text"])
-	if !strings.Contains(text, "私人邀请") || !strings.Contains(text, "待审核") ||
+	if !strings.Contains(text, "私人邀请") || !strings.Contains(text, "已收录 2 · 待审核 0") ||
 		strings.Contains(text, "Batch_Private001") || params["reply_parameters"] != nil {
 		t.Fatalf("batch receipt exposed its private invitation or lost review state: %#v", params)
 	}

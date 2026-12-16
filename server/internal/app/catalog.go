@@ -576,6 +576,11 @@ func (a *App) limitCatalogSubmission(userID int64) error {
 }
 
 func (a *App) catalogSubmit(ctx context.Context, userID int64, input Row, actor int64) (Row, error) {
+	if actor == 0 {
+		if _, invite := telegramInviteURL(str(input["url"])); invite {
+			return a.submitTelegramWithFields(ctx, userID, input)
+		}
+	}
 	if str(a.Settings()["submissions_enabled"]) != "1" {
 		return nil, catalogErr(403, "暂未开放资源提交，请稍后再来。")
 	}
@@ -611,6 +616,7 @@ func (a *App) persistCatalogSubmissionContext(ctx context.Context, userID int64,
 		if err != nil {
 			return nil, err
 		}
+		_, privateInvite := telegramInviteURL(link)
 		if err = catalogLock(tx, hash(link)); err != nil {
 			return nil, err
 		}
@@ -659,9 +665,13 @@ func (a *App) persistCatalogSubmissionContext(ctx context.Context, userID int64,
 			return nil, err
 		}
 		result := Row{"id": id, "status": "pending", "title": data["title"], "url": data["url"], "type": data["type"]}
-		if eligibleForAutoApproval && actor == 0 && str(flags[settingSubmissionsAutoApprove]) == "1" {
+		if actor == 0 && eligibleForAutoApproval && (privateInvite || str(flags[settingSubmissionsAutoApprove]) == "1") {
 			s["id"] = id
-			resourceID, err := catalogResolveSubmission(tx, s, "approved", "系统自动审核通过", 0, true)
+			reason := "系统自动审核通过"
+			if privateInvite {
+				reason = "私人邀请链接免审自动收录"
+			}
+			resourceID, err := catalogResolveSubmission(tx, s, "approved", reason, 0, true)
 			if err != nil {
 				return nil, err
 			}

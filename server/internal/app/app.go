@@ -42,6 +42,8 @@ type App struct {
 	botPollingMu          sync.Mutex
 	catalogCacheOnce      sync.Once
 	catalogCache          *catalogCacheState
+	affiliateConfigMu     sync.Mutex
+	affiliateConfig       affiliateSearchConfigCache
 }
 
 var location, _ = time.LoadLocation("Asia/Shanghai")

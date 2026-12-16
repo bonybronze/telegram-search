@@ -869,7 +869,7 @@ function reset() {
                 <el-icon><Check /></el-icon>上一页 / 下一页原消息更新
               </li>
               <li>
-                <el-icon><Check /></el-icon>提交链接，进入后台审核
+                <el-icon><Check /></el-icon>提交链接，私人邀请链接免审收录
               </li>
               <li>
                 <el-icon><Check /></el-icon>按钮归属校验与过期提示
@@ -1046,7 +1046,7 @@ Authorization: Bearer YOUR_API_KEY</pre>
           <div v-if="read('submissions_enabled')" class="setting-row">
             <div>
               <strong>接受资源提交</strong>
-              <p>允许网站用户和 Telegram 用户提交公开链接</p>
+              <p>允许用户通过网站和机器人提交公开链接和私人邀请链接</p>
             </div>
             <el-switch
               :disabled="!can('update') || !write('submissions_enabled')"
@@ -1058,10 +1058,11 @@ Authorization: Bearer YOUR_API_KEY</pre>
           </div>
           <div v-if="read('submissions_auto_approve')" class="setting-row">
             <div>
-              <strong>自动审核收录</strong>
+              <strong>自动审核 Telegram 公开链接</strong>
               <p>
-                开启后，类型和资料与 Telegram 公开预览一致的新申请将自动发布。
-                私人邀请、网站、无法确认类型或自改资料的申请仍需人工审核；已有申请不受影响。
+                开启后，新提交的 Telegram 公开链接在类型和资料与公开预览一致时自动发布。
+                新提交的私人邀请链接无论开关是否开启都免审发布，可公开搜索。
+                网站、无法核实的公开链接和已有待审申请仍需人工审核。
               </p>
             </div>
             <el-switch
@@ -1069,7 +1070,7 @@ Authorization: Bearer YOUR_API_KEY</pre>
               v-model="settings.submissions_auto_approve"
               active-value="1"
               inactive-value="0"
-              aria-label="自动审核收录"
+              aria-label="自动审核 Telegram 公开链接"
             />
           </div>
           <div v-if="read('public_api_enabled')" class="setting-row">

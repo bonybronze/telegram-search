@@ -264,11 +264,9 @@ func (a *App) submitWebCatalog(ctx context.Context, userID int64, input Row) (Ro
 		return a.submitTelegramWithFields(ctx, userID, input)
 	default:
 		if telegramDetectedType(kind) && str(a.Settings()[settingSubmissionsAutoApprove]) == "1" {
-			if _, invite := telegramInviteURL(str(input["url"])); !invite {
-				return a.submitTelegramWithFields(ctx, userID, input)
-			}
+			return a.submitTelegramWithFields(ctx, userID, input)
 		}
-		return a.Submit(userID, input)
+		return a.catalogSubmit(ctx, userID, input, 0)
 	}
 }
 
@@ -299,7 +297,8 @@ func (a *App) submitTelegramFields(ctx context.Context, userID int64, input Row,
 	if str(settings["submissions_enabled"]) != "1" {
 		return nil, catalogErr(403, "暂未开放资源提交，请稍后再来。")
 	}
-	if manual && !telegramCountedChat(kind) && str(settings[settingSubmissionsAutoApprove]) != "1" {
+	_, invite := telegramInviteURL(link)
+	if !invite && manual && !telegramCountedChat(kind) && str(settings[settingSubmissionsAutoApprove]) != "1" {
 		return a.Submit(userID, input)
 	}
 	u, e := one(a.DB, "SELECT * FROM ts_users WHERE id=?", userID)
@@ -328,9 +327,20 @@ func (a *App) submitTelegramFields(ctx context.Context, userID int64, input Row,
 			return nil, e
 		}
 	}
-	_, invite := telegramInviteURL(link)
 	meta, e := a.fetchTelegramMetadata(ctx, link)
-	eligible := e == nil && !invite &&
+	if invite {
+		// Only publish Telegram's metadata, even for manually filled web forms.
+		// Some private chats have no accessible preview at all.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if e != nil {
+			meta = Row{"title": "Telegram 私人邀请", "type": "other", "url": link}
+		}
+		meta["category_id"] = input["category_id"]
+		return a.persistCatalogSubmissionContext(ctx, userID, meta, 0, true, telegramChatMembers(str(meta["type"]), meta))
+	}
+	eligible := e == nil &&
 		telegramDetectedType(str(meta["type"])) && !boolean(meta["title_fallback"]) && !boolean(meta["unverified_media"]) &&
 		(!manual || str(meta["type"]) == kind) &&
 		(title == "" || title == str(meta["title"])) && (description == "" || description == str(meta["description"]))
@@ -341,8 +351,6 @@ func (a *App) submitTelegramFields(ctx context.Context, userID int64, input Row,
 		switch {
 		case manual:
 			return a.persistCatalogSubmissionContext(ctx, userID, input, 0, false, 0)
-		case invite:
-			meta = Row{"title": "Telegram 私人邀请", "type": "other", "url": link}
 		case title != "":
 			// The web form can provide a title even when Telegram can't
 			// confirm the type. Allow an administrator to review it.

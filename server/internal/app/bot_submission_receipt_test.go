@@ -42,6 +42,15 @@ func TestBotSubmissionReceiptLayout(t *testing.T) {
 		strings.Contains(invite, "UnlistedInvite") || strings.Contains(invite, "<a ") {
 		t.Fatalf("incorrect private invitation disclosure: %q", invite)
 	}
+	private := catalogMerge(pending, Row{"url": "https://t.me/+UnlistedInvite", "status": "approved",
+		"title": "示例群 UnlistedInvite https://t.me/+UnlistedInvite"})
+	for _, custom := range []bool{true, false} {
+		receipt := botSubmissionReceipt(private, true, icons, custom)
+		if !strings.Contains(receipt, "已收录") || !strings.Contains(receipt, "查看详情") || !strings.Contains(receipt, "公开搜索") ||
+			strings.Contains(receipt, "UnlistedInvite") || strings.Contains(receipt, "审核通过后") || strings.Contains(receipt, "待审核") {
+			t.Fatalf("incorrect approved invite receipt: %q", receipt)
+		}
+	}
 }
 
 func TestBotSubmissionReceiptFallback(t *testing.T) {

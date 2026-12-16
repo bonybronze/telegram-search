@@ -133,6 +133,9 @@ return (static function (): array {
             "reward_amount" => "每日首搜奖励",
             "reward_daily_cap" => "全站每日奖励上限",
             "reward_user_cap" => "单用户累计奖励上限",
+            "affiliate_enabled" => "启用邀请收益",
+            "affiliate_search_reward" => "邀请搜索奖励",
+            "affiliate_ad_commission_bps" => "邀请广告佣金比例（基点）",
             "public_url" => "网站根地址",
         ],
         "writable" => [
@@ -145,6 +148,9 @@ return (static function (): array {
             "reward_amount",
             "reward_daily_cap",
             "reward_user_cap",
+            "affiliate_enabled",
+            "affiliate_search_reward",
+            "affiliate_ad_commission_bps",
             "public_url",
         ],
     ];
