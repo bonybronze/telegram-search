@@ -59,6 +59,9 @@ func (a *App) botCommerceView(s Row) (string, [][]Row, error) {
 	title := func(icon, text string) string { return a.iconHTML(icon) + " <b>" + text + "</b>\n\n" }
 	rows := [][]Row{}
 	text := ""
+	if state == "personal_list" {
+		return a.personalListView(s, p)
+	}
 	if strings.HasPrefix(state, "personal_") {
 		return a.personalDetailView(s, p)
 	}

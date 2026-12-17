@@ -38,10 +38,16 @@ func TestPersonalCenterPrivateFlowMySQL(t *testing.T) {
 		f.state("personal")
 	}
 	open(1)
-	for _, fragment := range []string{"个人中心", "技术&lt;&amp;&gt;", "@example_owner", "账户 ID：<code>7990535302</code>", "12.345678 USDT", "暂无归属"} {
+	for _, fragment := range []string{"个人中心", "技术&lt;&amp;&gt;", "@example_owner", "账户 ID：<code>7990535302</code>", "12.345678 USDT", "点击进入列表查看详情和管理选项"} {
 		if !strings.Contains(str(show()["text"]), fragment) {
 			t.Fatalf("missing %s in %v", fragment, show()["text"])
 		}
+	}
+	if !strings.Contains(encode(show()["reply_markup"]), "查看我的群组与频道") {
+		t.Fatal("personal center should include the resource list entry button")
+	}
+	if strings.Contains(encode(show()["reply_markup"]), ":myitem") {
+		t.Fatal("personal center should open the resource list through a button")
 	}
 	privateURL := "https://t.me/+MyPrivateFixture"
 	private := seedCatalogKeywordResource(t, a, Row{"owner_id": owner, "type": "channel", "url": privateURL, "url_hash": hash(privateURL), "title": "私密 MyPrivateFixture", "description": privateURL}, true)
@@ -77,6 +83,8 @@ func TestPersonalCenterPrivateFlowMySQL(t *testing.T) {
 		t.Fatal("button missing", label, show())
 		return ""
 	}
+	f.click(buttonAction("查看我的群组与频道"))
+	f.state("personal_list")
 	panel := encode(show())
 	if strings.Contains(panel, "他人") || strings.Contains(panel, "不应列出") || strings.Contains(panel, "MyPrivateFixture") || strings.Count(panel, ":myitem") != 5 {
 		t.Fatal("incorrect personal resource scope", panel)
@@ -89,9 +97,9 @@ func TestPersonalCenterPrivateFlowMySQL(t *testing.T) {
 	if strings.Contains(encode(show()), "MyPrivateFixture") || strings.Contains(encode(show()), "群管理") || !strings.Contains(encode(show()), "频道详情") {
 		t.Fatal("private detail exposed group features or invite")
 	}
-	f.click(buttonAction("返回个人中心"))
+	f.click(buttonAction("返回列表"))
 	f.click(buttonAction("上一页"))
-	s := f.state("personal")
+	s := f.state("personal_list")
 	if err = a.personalAction(ctx, s, decode(str(s["payload"])), "myitem"+str(other)); err == nil {
 		t.Fatal("forged foreign resource accepted")
 	}
@@ -129,7 +137,7 @@ func TestPersonalCenterPrivateFlowMySQL(t *testing.T) {
 	if err = a.botCommerceCallback(ctx, confirm, f.botID); err != nil {
 		t.Fatal(err)
 	}
-	f.state("personal")
+	f.state("personal_list")
 	if strings.Contains(encode(show()), "蓝鲸交流") || !strings.Contains(str(show()["text"]), "已解除归属") {
 		t.Fatal("list did not refresh", show())
 	}
@@ -146,6 +154,7 @@ func TestPersonalCenterPrivateFlowMySQL(t *testing.T) {
 		t.Fatal("submission history disappeared")
 	}
 	open(3)
+	f.click(buttonAction("查看我的群组与频道"))
 	f.click(buttonAction("私密"))
 	f.click(buttonAction("解除归属"))
 	if _, err := a.DB.Exec("UPDATE ts_resources SET owner_id=? WHERE id=?", owner+1, private); err != nil {

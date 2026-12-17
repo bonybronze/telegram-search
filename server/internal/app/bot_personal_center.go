@@ -64,10 +64,6 @@ func (a *App) personalView(s, p Row, balance string) (string, [][]Row, error) {
 		return "", nil, cErr(403, "账号状态已变更，请重新打开个人中心。")
 	}
 	info := object(p["personal"])
-	items, prev, next, err := a.personalPage(userID, integer(info["cursor"]), boolean(info["previous"]))
-	if err != nil {
-		return "", nil, err
-	}
 	username := "未设置"
 	if name := str(profile["username"]); name != "" {
 		username = "@" + strings.TrimPrefix(name, "@")
@@ -79,13 +75,28 @@ func (a *App) personalView(s, p Row, balance string) (string, [][]Row, error) {
 	if notice := str(info["notice"]); notice != "" {
 		text += a.iconHTML("check") + " " + escape(notice) + "\n\n"
 	}
-	text += a.iconHTML("group") + " <b>我的群组与频道</b>\n"
+	text += a.iconHTML("group") + " <b>我的群组与频道</b>\n点击进入列表查看详情和管理选项。"
+	button := func(label, action, icon string) Row { return a.botCommerceButton(s, label, action, icon) }
+	var rows [][]Row
+	rows = append(rows, []Row{button("查看我的群组与频道", "myresources", "group")})
+	rows = append(rows, []Row{button("我的钱包", "home", "user"), button("我的提交记录", "submissions1", "file")},
+		[]Row{button("邀请赚钱", "affiliate", "star"), button("刷新资料", "my", "refresh")}, a.homeRow())
+	return text, rows, nil
+}
+
+func (a *App) personalListView(s, p Row) (string, [][]Row, error) {
+	info := object(p["personal"])
+	items, prev, next, err := a.personalPage(integer(s["user_id"]), integer(info["cursor"]), boolean(info["previous"]))
+	if err != nil {
+		return "", nil, err
+	}
+	button := func(label, action, icon string) Row { return a.botCommerceButton(s, label, action, icon) }
+	text := a.iconHTML("group") + " <b>我的群组与频道</b>\n"
 	if len(items) == 0 {
 		text += "暂无归属的群组或频道。发送 /add 提交链接，或查看下方提交记录。"
 	} else {
 		text += "点击名称查看收录详情及管理选项。"
 	}
-	button := func(label, action, icon string) Row { return a.botCommerceButton(s, label, action, icon) }
 	var rows [][]Row
 	for _, item := range items {
 		kind := str(item["type"])
@@ -101,8 +112,7 @@ func (a *App) personalView(s, p Row, balance string) (string, [][]Row, error) {
 	if len(nav) > 0 {
 		rows = append(rows, nav)
 	}
-	rows = append(rows, []Row{button("我的钱包", "home", "user"), button("我的提交记录", "submissions1", "file")},
-		[]Row{button("邀请赚钱", "affiliate", "star"), button("刷新资料", "my", "refresh")}, a.homeRow())
+	rows = append(rows, []Row{button("返回个人中心", "mycenter", "left")})
 	return text, rows, nil
 }
 
@@ -144,6 +154,19 @@ func (a *App) personalAction(ctx context.Context, s, p Row, action string) error
 		return nil
 	}
 	if state == "personal" {
+		if action == "myresources" {
+			p["personal"] = Row{}
+			s["state"] = "personal_list"
+			return nil
+		}
+		return invalid
+	}
+	if state == "personal_list" {
+		if action == "mycenter" {
+			delete(p, "personal")
+			s["state"] = "personal"
+			return nil
+		}
 		for _, prefix := range []string{"myprev", "mynext"} {
 			if suffix, found := strings.CutPrefix(action, prefix); found && integer(suffix) > 0 {
 				p["personal"] = Row{"cursor": suffix, "previous": prefix == "myprev"}
@@ -177,7 +200,7 @@ func (a *App) personalAction(ctx context.Context, s, p Row, action string) error
 			}
 			page["notice"] = "已解除归属，收录和提交记录已保留。"
 		}
-		s["state"], p["personal"] = "personal", page
+		s["state"], p["personal"] = "personal_list", page
 		return nil
 	}
 	r, err := a.personalResource(s, integer(info["id"]))
@@ -213,7 +236,7 @@ func (a *App) personalDetailView(s, p Row) (string, [][]Row, error) {
 		return "", nil, err
 	}
 	button := func(label, action, icon string) Row { return a.botCommerceButton(s, label, action, icon) }
-	back := []Row{button("返回个人中心", "mylist", "left")}
+	back := []Row{button("返回列表", "mylist", "left")}
 	if r == nil || str(r["url_hash"]) != str(info["hash"]) {
 		return "资料或归属已变更，请返回列表重新选择。", [][]Row{back}, nil
 	}
