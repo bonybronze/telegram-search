@@ -71,7 +71,7 @@ func (a *App) botCommerceView(s Row) (string, [][]Row, error) {
 	}
 	switch state {
 	case "personal":
-		return a.personalView(s, p, balance)
+		return a.personalView(s, balance)
 	case "home":
 		text = title("user", "我的钱包") + "账户 ID：<code>" + str(telegramID) + "</code>\n可用余额：<b>" + balance + " USDT</b>\n\n充值、广告购买和账单查询，均可在这里完成。"
 		rows = append(rows,

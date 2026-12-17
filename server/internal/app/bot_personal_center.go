@@ -52,7 +52,7 @@ func personalLabel(r Row, field string, limit int) string {
 	return clip(value, limit)
 }
 
-func (a *App) personalView(s, p Row, balance string) (string, [][]Row, error) {
+func (a *App) personalView(s Row, balance string) (string, [][]Row, error) {
 	userID, telegramID := integer(s["user_id"]), integer(s["telegram_user_id"])
 	profile, err := one(a.DB, `SELECT u.created_at, COALESCE(NULLIF(TRIM(t.display_name),''),u.display_name) nickname, t.username
 		FROM ts_users u LEFT JOIN ts_telegram_profiles t ON t.user_id=u.id AND t.telegram_id=u.telegram_id
@@ -63,7 +63,6 @@ func (a *App) personalView(s, p Row, balance string) (string, [][]Row, error) {
 	if profile == nil {
 		return "", nil, cErr(403, "账号状态已变更，请重新打开个人中心。")
 	}
-	info := object(p["personal"])
 	username := "未设置"
 	if name := str(profile["username"]); name != "" {
 		username = "@" + strings.TrimPrefix(name, "@")
@@ -72,9 +71,6 @@ func (a *App) personalView(s, p Row, balance string) (string, [][]Row, error) {
 		"昵称：" + escape(profile["nickname"]) + "\n用户名：" + escape(username) +
 		"\n账户 ID：<code>" + str(telegramID) + "</code>\n注册时间：" + str(profile["created_at"]) +
 		"\n可用余额：<b>" + balance + " USDT</b>\n\n"
-	if notice := str(info["notice"]); notice != "" {
-		text += a.iconHTML("check") + " " + escape(notice) + "\n\n"
-	}
 	text += a.iconHTML("group") + " <b>我的群组与频道</b>\n点击进入列表查看详情和管理选项。"
 	button := func(label, action, icon string) Row { return a.botCommerceButton(s, label, action, icon) }
 	var rows [][]Row
@@ -92,8 +88,11 @@ func (a *App) personalListView(s, p Row) (string, [][]Row, error) {
 	}
 	button := func(label, action, icon string) Row { return a.botCommerceButton(s, label, action, icon) }
 	text := a.iconHTML("group") + " <b>我的群组与频道</b>\n"
+	if notice := str(info["notice"]); notice != "" {
+		text += a.iconHTML("check") + " " + escape(notice) + "\n\n"
+	}
 	if len(items) == 0 {
-		text += "暂无归属的群组或频道。发送 /add 提交链接，或查看下方提交记录。"
+		text += "暂无归属的群组或频道。发送 /add 提交链接，或返回个人中心查看「我的提交记录」。"
 	} else {
 		text += "点击名称查看收录详情及管理选项。"
 	}

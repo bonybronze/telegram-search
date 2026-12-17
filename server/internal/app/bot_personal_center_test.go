@@ -65,6 +65,9 @@ func TestPersonalCenterPrivateFlowMySQL(t *testing.T) {
 	postURL := "https://t.me/example_post/123"
 	seedCatalogKeywordResource(t, a, Row{"title": "不应列出帖子", "owner_id": owner, "url": postURL, "url_hash": hash(postURL)}, true)
 	open(2)
+	if strings.Contains(encode(show()), ":myitem") || strings.Contains(encode(show()), "蓝鲸交流") {
+		t.Fatal("owned resources should only appear after opening the list")
+	}
 	buttonAction := func(label string) string {
 		t.Helper()
 		for _, row := range rowsOfRows(object(show()["reply_markup"])["inline_keyboard"]) {
@@ -149,6 +152,8 @@ func TestPersonalCenterPrivateFlowMySQL(t *testing.T) {
 		t.Fatal("detach damaged records", kept, err)
 	}
 	assertCatalogKeywordResultIDs(t, searchCatalogKeywords(t, a, Row{"q": "蓝鲸"}), group)
+	f.click(buttonAction("返回个人中心"))
+	f.state("personal")
 	f.click(buttonAction("我的提交记录"))
 	if !strings.Contains(str(show()["text"]), "蓝鲸交流") {
 		t.Fatal("submission history disappeared")
