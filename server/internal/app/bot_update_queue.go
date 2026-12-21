@@ -11,7 +11,10 @@ import (
 )
 
 const (
-	botUpdateWorkerCount = 8
+	// Queue jobs may perform one or more Telegram API calls. Keep enough
+	// consumers to drain a burst while the per-chat anti-reordering predicate
+	// still guarantees sequential handling for each conversation.
+	botUpdateWorkerCount = 32
 	botUpdateLease       = 2 * time.Minute
 	botUpdateMaxAttempts = int64(5)
 	botUpdateSettleDelay = 250 * time.Millisecond
