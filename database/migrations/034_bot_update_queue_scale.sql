@@ -1,0 +1,1 @@
+-- Queue lookup indexes are created idempotently by ensureBotUpdateQueueSchema.

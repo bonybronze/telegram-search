@@ -1,0 +1,188 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+func insertBotUpdateQueueRows(t *testing.T, app *App, rows []Row) {
+	t.Helper()
+	tx, err := app.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO ts_bot_update_queue
+		(bot_id,update_id,credential_version,bot_payload,update_payload,chat_id,state,attempts,not_before,lease_until,lease_token,last_error,created_at,updated_at,completed_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for _, row := range rows {
+		if _, err := stmt.Exec(
+			row["bot_id"], row["update_id"], row["credential_version"],
+			"{}", "{}", row["chat_id"], row["state"], row["attempts"],
+			row["not_before"], row["lease_until"], row["lease_token"], "",
+			now(), now(), row["completed_at"],
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func queueFixtureRow(botID, updateID, chatID int64, state string) Row {
+	return Row{
+		"bot_id": botID, "update_id": updateID, "credential_version": "queue-test",
+		"chat_id": chatID, "state": state, "attempts": int64(0),
+		"not_before": int64(0), "lease_until": int64(0), "lease_token": "",
+		"completed_at": nil,
+	}
+}
+
+func TestBotUpdateQueueClaimKeepsChatOrderWithLargeHistoryMySQL(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	const botID = int64(9053974590)
+	history := make([]Row, 0, 25_000)
+	old := time.Now().Add(-31 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+	for id := int64(1); id <= 25_000; id++ {
+		row := queueFixtureRow(botID, id, id%97+1, "done")
+		row["completed_at"] = old
+		history = append(history, row)
+	}
+	history = append(history,
+		queueFixtureRow(botID, 100_001, 77, "pending"),
+		queueFixtureRow(botID, 100_002, 77, "pending"),
+		queueFixtureRow(botID, 100_003, 78, "pending"),
+	)
+	insertBotUpdateQueueRows(t, app, history)
+
+	first, err := app.claimBotUpdate(context.Background(), botID)
+	if err != nil || first == nil {
+		t.Fatalf("claim first update = %#v, err=%v", first, err)
+	}
+	if got := integer(first["update_id"]); got != 100_001 {
+		t.Fatalf("first claimed update_id=%d, want 100001", got)
+	}
+	if err := app.finishBotUpdate(context.Background(), first, nil); err != nil {
+		t.Fatal(err)
+	}
+	second, err := app.claimBotUpdate(context.Background(), botID)
+	if err != nil || second == nil {
+		t.Fatalf("claim second update = %#v, err=%v", second, err)
+	}
+	if got := integer(second["update_id"]); got != 100_002 {
+		t.Fatalf("second claimed update_id=%d, want 100002", got)
+	}
+}
+
+func TestBotUpdateQueueClaimRecoversExpiredLeaseBeforeLaterMessage(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	const botID = int64(9053974590)
+	rows := []Row{
+		queueFixtureRow(botID, 200_001, 88, "running"),
+		queueFixtureRow(botID, 200_002, 88, "pending"),
+	}
+	rows[0]["attempts"] = int64(1)
+	rows[0]["lease_until"] = time.Now().Add(-time.Minute).UnixMilli()
+	rows[0]["lease_token"] = "expired-token"
+	insertBotUpdateQueueRows(t, app, rows)
+
+	job, err := app.claimBotUpdate(context.Background(), botID)
+	if err != nil || job == nil {
+		t.Fatalf("claim expired lease = %#v, err=%v", job, err)
+	}
+	if got := integer(job["update_id"]); got != 200_001 {
+		t.Fatalf("claimed update_id=%d, want expired 200001", got)
+	}
+	if got := integer(job["attempts"]); got != 2 {
+		t.Fatalf("claimed attempts=%d, want 2", got)
+	}
+}
+
+func TestBotUpdateQueueClaimDoesNotDuplicateConcurrentClaimsMySQL(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	const botID = int64(9053974590)
+	const jobs = 24
+	rows := make([]Row, 0, jobs)
+	for i := int64(0); i < jobs; i++ {
+		rows = append(rows, queueFixtureRow(botID, 300_000+i, 1_000+i, "pending"))
+	}
+	insertBotUpdateQueueRows(t, app, rows)
+
+	start := make(chan struct{})
+	results := make(chan int64, jobs)
+	errs := make(chan error, jobs)
+	var wg sync.WaitGroup
+	for i := 0; i < jobs; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			job, err := app.claimBotUpdate(context.Background(), botID)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if job != nil {
+				results <- integer(job["id"])
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	claimed := make([]int64, 0, jobs)
+	for id := range results {
+		claimed = append(claimed, id)
+	}
+	slices.Sort(claimed)
+	if len(claimed) != jobs {
+		t.Fatalf("claimed %d/%d jobs; ids=%v", len(claimed), jobs, claimed)
+	}
+	for i := 1; i < len(claimed); i++ {
+		if claimed[i] == claimed[i-1] {
+			t.Fatalf("duplicate claim id=%d", claimed[i])
+		}
+	}
+	var running int
+	if err := app.DB.QueryRow("SELECT COUNT(*) FROM ts_bot_update_queue WHERE bot_id=? AND state='running'", botID).Scan(&running); err != nil {
+		t.Fatal(err)
+	}
+	if running != jobs {
+		t.Fatalf("running rows=%d, want %d", running, jobs)
+	}
+}
+
+func TestBotUpdateQueueClaimIgnoresDelayedRetry(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	const botID = int64(9053974590)
+	row := queueFixtureRow(botID, 400_001, 99, "pending")
+	row["not_before"] = time.Now().Add(time.Hour).UnixMilli()
+	insertBotUpdateQueueRows(t, app, []Row{row})
+	job, err := app.claimBotUpdate(context.Background(), botID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job != nil {
+		t.Fatalf("claimed delayed retry: %#v", job)
+	}
+	var state string
+	if err := app.DB.QueryRow("SELECT state FROM ts_bot_update_queue WHERE bot_id=? AND update_id=?", botID, row["update_id"]).Scan(&state); err != nil {
+		t.Fatal(fmt.Errorf("read delayed row: %w", err))
+	}
+	if state != "pending" {
+		t.Fatalf("delayed row state=%q, want pending", state)
+	}
+}

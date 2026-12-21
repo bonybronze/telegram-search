@@ -87,15 +87,26 @@ func (a *App) claimBotUpdate(ctx context.Context, botID int64) (Row, error) {
 	defer tx.Rollback()
 	at := time.Now().UnixMilli()
 	job, err := one(tx, `SELECT q.* FROM ts_bot_update_queue q
-		WHERE q.bot_id=? AND (
-			(q.state='pending' AND q.not_before<=?) OR
-			(q.state='running' AND q.lease_until<=?)
-		) AND NOT EXISTS (
+		WHERE q.bot_id=? AND q.state='pending' AND q.not_before<=?
+		AND NOT EXISTS (
 			SELECT 1 FROM ts_bot_update_queue older
 			WHERE older.bot_id=q.bot_id AND older.chat_id=q.chat_id AND older.update_id<q.update_id
 				AND older.state IN ('pending','running')
 		)
-		ORDER BY q.update_id LIMIT 1 FOR UPDATE SKIP LOCKED`, botID, at, at)
+		ORDER BY q.update_id LIMIT 1 FOR UPDATE SKIP LOCKED`, botID, at)
+	if err == nil && job == nil {
+		// Keep pending and expired leases in separate statements. The previous
+		// OR predicate made MySQL scan a large part of completed queue history
+		// before applying the state filters.
+		job, err = one(tx, `SELECT q.* FROM ts_bot_update_queue q
+			WHERE q.bot_id=? AND q.state='running' AND q.lease_until<=?
+			AND NOT EXISTS (
+				SELECT 1 FROM ts_bot_update_queue older
+				WHERE older.bot_id=q.bot_id AND older.chat_id=q.chat_id AND older.update_id<q.update_id
+					AND older.state IN ('pending','running')
+			)
+			ORDER BY q.update_id LIMIT 1 FOR UPDATE SKIP LOCKED`, botID, at)
+	}
 	if err != nil {
 		return nil, err
 	}
