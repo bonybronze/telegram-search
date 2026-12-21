@@ -186,3 +186,45 @@ func TestBotUpdateQueueClaimIgnoresDelayedRetry(t *testing.T) {
 		t.Fatalf("delayed row state=%q, want pending", state)
 	}
 }
+
+func TestBotUpdateQueuePriorityFastLanePrefersNewChatWithoutSkippingHead(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	const botID = int64(9053974590)
+
+	// Insert an older chat backlog first. Its rows have lower queue IDs, so the
+	// fast lane should leave them behind when a newer chat is ready.
+	rows := []Row{
+		queueFixtureRow(botID, 500_001, 501, "pending"),
+		queueFixtureRow(botID, 500_002, 501, "pending"),
+		queueFixtureRow(botID, 600_001, 602, "pending"),
+		queueFixtureRow(botID, 600_002, 602, "pending"),
+	}
+	insertBotUpdateQueueRows(t, app, rows)
+
+	first, err := app.claimBotUpdate(context.Background(), botID, true)
+	if err != nil || first == nil {
+		t.Fatalf("priority claim = %#v, err=%v", first, err)
+	}
+	if got := integer(first["chat_id"]); got != 602 {
+		t.Fatalf("priority claim chat_id=%d, want new chat 602", got)
+	}
+	if got := integer(first["update_id"]); got != 600_001 {
+		t.Fatalf("priority claim update_id=%d, want chat head 600001", got)
+	}
+
+	// Completing the head exposes the next update from the same chat. The
+	// fast lane must never jump to 600002 while 600001 is still pending.
+	if err := app.finishBotUpdate(context.Background(), first, nil); err != nil {
+		t.Fatal(err)
+	}
+	second, err := app.claimBotUpdate(context.Background(), botID, true)
+	if err != nil || second == nil {
+		t.Fatalf("priority second claim = %#v, err=%v", second, err)
+	}
+	if got := integer(second["chat_id"]); got != 602 {
+		t.Fatalf("priority second claim chat_id=%d, want same chat 602", got)
+	}
+	if got := integer(second["update_id"]); got != 600_002 {
+		t.Fatalf("priority second claim update_id=%d, want 600002", got)
+	}
+}

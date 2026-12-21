@@ -15,9 +15,13 @@ const (
 	// consumers to drain a burst while the per-chat anti-reordering predicate
 	// still guarantees sequential handling for each conversation.
 	botUpdateWorkerCount = 32
-	botUpdateLease       = 2 * time.Minute
-	botUpdateMaxAttempts = int64(5)
-	botUpdateSettleDelay = 250 * time.Millisecond
+	// Keep a small fast lane for newly-arrived chats. The remaining workers
+	// continue draining the queue from oldest to newest so historical work is
+	// not starved while a large backlog is being processed.
+	botUpdatePriorityWorkerCount = 8
+	botUpdateLease               = 2 * time.Minute
+	botUpdateMaxAttempts         = int64(5)
+	botUpdateSettleDelay         = 250 * time.Millisecond
 )
 
 func botUpdateChatID(update Row) int64 {
@@ -79,7 +83,14 @@ func (a *App) botQueueStatus(botID int64) Row {
 	return row
 }
 
-func (a *App) claimBotUpdate(ctx context.Context, botID int64) (Row, error) {
+// claimBotUpdate claims the oldest eligible update by default. Passing true
+// enables the fast lane, which chooses the newest eligible chat head first so
+// a newly-active private chat is not blocked behind unrelated historical
+// backlog. The per-chat anti-reordering predicate remains in both paths.
+//
+// The variadic argument preserves the original call signature for tests and
+// other callers while allowing workers to opt into the fast lane.
+func (a *App) claimBotUpdate(ctx context.Context, botID int64, prioritizeLatest ...bool) (Row, error) {
 	if botID <= 0 {
 		return nil, nil
 	}
@@ -89,26 +100,34 @@ func (a *App) claimBotUpdate(ctx context.Context, botID int64) (Row, error) {
 	}
 	defer tx.Rollback()
 	at := time.Now().UnixMilli()
-	job, err := one(tx, `SELECT q.* FROM ts_bot_update_queue q
+	orderBy := "q.update_id ASC"
+	if len(prioritizeLatest) > 0 && prioritizeLatest[0] {
+		// Queue IDs are monotonically allocated at enqueue time and avoid
+		// relying on Telegram update IDs from a previous bot credential.
+		orderBy = "q.id DESC"
+	}
+	pendingQuery := `SELECT q.* FROM ts_bot_update_queue q
 		WHERE q.bot_id=? AND q.state='pending' AND q.not_before<=?
 		AND NOT EXISTS (
 			SELECT 1 FROM ts_bot_update_queue older
 			WHERE older.bot_id=q.bot_id AND older.chat_id=q.chat_id AND older.update_id<q.update_id
 				AND older.state IN ('pending','running')
 		)
-		ORDER BY q.update_id LIMIT 1 FOR UPDATE SKIP LOCKED`, botID, at)
+		ORDER BY ` + orderBy + ` LIMIT 1 FOR UPDATE SKIP LOCKED`
+	job, err := one(tx, pendingQuery, botID, at)
 	if err == nil && job == nil {
 		// Keep pending and expired leases in separate statements. The previous
 		// OR predicate made MySQL scan a large part of completed queue history
 		// before applying the state filters.
-		job, err = one(tx, `SELECT q.* FROM ts_bot_update_queue q
+		leaseQuery := `SELECT q.* FROM ts_bot_update_queue q
 			WHERE q.bot_id=? AND q.state='running' AND q.lease_until<=?
 			AND NOT EXISTS (
 				SELECT 1 FROM ts_bot_update_queue older
 				WHERE older.bot_id=q.bot_id AND older.chat_id=q.chat_id AND older.update_id<q.update_id
 					AND older.state IN ('pending','running')
 			)
-			ORDER BY q.update_id LIMIT 1 FOR UPDATE SKIP LOCKED`, botID, at)
+			ORDER BY ` + orderBy + ` LIMIT 1 FOR UPDATE SKIP LOCKED`
+		job, err = one(tx, leaseQuery, botID, at)
 	}
 	if err != nil {
 		return nil, err
@@ -254,8 +273,9 @@ func (a *App) runBotUpdateWorker(ctx context.Context, botID int64, worker int) {
 	}()
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
+	prioritizeLatest := worker < botUpdatePriorityWorkerCount
 	for ctx.Err() == nil {
-		job, err := a.claimBotUpdate(ctx, botID)
+		job, err := a.claimBotUpdate(ctx, botID, prioritizeLatest)
 		if err != nil {
 			if !waitContext(ctx, time.Second) {
 				return
