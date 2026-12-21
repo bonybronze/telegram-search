@@ -18,6 +18,10 @@ func ensureBotUpdateQueueSchema(ctx context.Context, conn *sql.Conn) error {
 		{"idx_bot_update_pending_order", "bot_id,state,not_before,update_id,id"},
 		{"idx_bot_update_lease_order", "bot_id,state,lease_until,update_id,id"},
 		{"idx_bot_update_chat_order", "bot_id,chat_id,state,update_id,id"},
+		// The priority lane orders by queue id descending. Keep that access
+		// path indexable so it does not sort the entire pending backlog.
+		{"idx_bot_update_pending_latest", "bot_id,state,not_before,id,update_id"},
+		{"idx_bot_update_lease_latest", "bot_id,state,lease_until,id,update_id"},
 	}
 	changes := make([]string, 0, len(indexes))
 	for _, index := range indexes {

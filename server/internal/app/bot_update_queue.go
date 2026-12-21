@@ -14,11 +14,14 @@ const (
 	// Queue jobs may perform one or more Telegram API calls. Keep enough
 	// consumers to drain a burst while the per-chat anti-reordering predicate
 	// still guarantees sequential handling for each conversation.
-	botUpdateWorkerCount = 32
+	// Keep the database pressure bounded while still allowing independent
+	// chats to be processed concurrently. A small fast lane below ensures a
+	// fresh private/chat message is not blocked by historical backlog.
+	botUpdateWorkerCount = 8
 	// Keep a small fast lane for newly-arrived chats. The remaining workers
 	// continue draining the queue from oldest to newest so historical work is
 	// not starved while a large backlog is being processed.
-	botUpdatePriorityWorkerCount = 8
+	botUpdatePriorityWorkerCount = 2
 	botUpdateLease               = 2 * time.Minute
 	botUpdateMaxAttempts         = int64(5)
 	botUpdateSettleDelay         = 250 * time.Millisecond
