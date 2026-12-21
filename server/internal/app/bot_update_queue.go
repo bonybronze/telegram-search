@@ -8,24 +8,18 @@ import (
 	"log"
 	"sync"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 const (
 	botUpdateClaimChatBatch = 64
-	// Queue jobs may perform one or more Telegram API calls. Keep enough
-	// consumers to drain a burst while the per-chat anti-reordering predicate
-	// still guarantees sequential handling for each conversation.
-	// Keep the database pressure bounded while still allowing independent
-	// chats to be processed concurrently. A small fast lane below ensures a
-	// fresh private/chat message is not blocked by historical backlog.
-	botUpdateWorkerCount = 8
-	// Keep a small fast lane for newly-arrived chats. The remaining workers
-	// continue draining the queue from oldest to newest so historical work is
-	// not starved while a large backlog is being processed.
-	botUpdatePriorityWorkerCount = 2
-	botUpdateLease               = 2 * time.Minute
-	botUpdateMaxAttempts         = int64(5)
-	botUpdateSettleDelay         = 250 * time.Millisecond
+	botUpdateWorkerCount    = 8
+	botUpdateClaimTimeout   = 2 * time.Second
+	botUpdatePollInterval   = 150 * time.Millisecond
+	botUpdateLease          = 2 * time.Minute
+	botUpdateMaxAttempts    = int64(5)
+	botUpdateSettleDelay    = 250 * time.Millisecond
 )
 
 func botUpdateChatID(update Row) int64 {
@@ -87,102 +81,107 @@ func (a *App) botQueueStatus(botID int64) Row {
 	return row
 }
 
-// claimBotUpdate claims the oldest eligible update by default. Passing true
-// enables the fast lane, which chooses the newest eligible chat first so a
-// newly-active private chat is not blocked behind unrelated historical
-// backlog.
-//
-// Candidate discovery is bounded by distinct chats. The previous query ran a
-// correlated anti-join for every queue row visited by the global ordering
-// scan, which became expensive with a large queue history. We now select a
-// bounded set of active chats, then use the chat/state indexes to lock and
-// inspect only the oldest pending and running row for each chat.
-//
-// The variadic argument preserves the original call signature for tests and
-// other callers while allowing workers to opt into the fast lane.
+// Discover only runnable chats, not arbitrary due followers. Aggregate active
+// rows first; a live lease or a delayed first message must disqualify a chat
+// BEFORE LIMIT. The unique lookup here uses BOTH columns, never an ordered
+// scan of the bot's entire update history.
+func (a *App) botUpdateCandidates(ctx context.Context, botID int64, latest bool) ([]int64, error) {
+	at := time.Now().UnixMilli()
+	orderBy := "q.update_id ASC"
+	if latest {
+		orderBy = "heads.latest_id DESC"
+	}
+	rows, err := a.DB.QueryContext(ctx, `SELECT heads.chat_id FROM (
+			SELECT chat_id, MAX(id) AS latest_id,
+				COALESCE(MIN(IF(state='running',update_id,NULL)),MIN(update_id)) AS head_update
+			FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending_order)
+			WHERE bot_id=? AND state IN ('pending','running')
+			GROUP BY chat_id
+		) AS heads
+		STRAIGHT_JOIN ts_bot_update_queue AS q FORCE INDEX (uq_bot_update)
+			ON q.bot_id=? AND q.update_id=heads.head_update
+		WHERE (q.state='pending' AND q.not_before<=?) OR (q.state='running' AND q.lease_until<=?)
+		ORDER BY `+orderBy+` LIMIT ?`, botID, botID, at, at, botUpdateClaimChatBatch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (a *App) claimBotUpdate(ctx context.Context, botID int64, prioritizeLatest ...bool) (Row, error) {
 	if botID <= 0 {
 		return nil, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
+	defer cancel()
+	chats, err := a.botUpdateCandidates(ctx, botID, len(prioritizeLatest) > 0 && prioritizeLatest[0])
+	if err != nil {
+		return nil, err
+	}
+	for _, chatID := range chats {
+		job, err := a.claimBotChat(ctx, botID, chatID)
+		if err != nil || job != nil {
+			return job, err
+		}
+	}
+	return nil, nil
+}
+
+// Lock one conversation per short transaction. NOWAIT applies to the head,
+// not its successors: SKIP LOCKED on an ordered range could reorder messages.
+func (a *App) claimBotChat(ctx context.Context, botID, chatID int64) (Row, error) {
+	ctx, cancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
+	defer cancel()
 	tx, err := a.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	at := time.Now().UnixMilli()
-	orderBy := "MIN(eligible.update_id) ASC"
-	if len(prioritizeLatest) > 0 && prioritizeLatest[0] {
-		// Queue IDs are monotonically allocated at enqueue time and avoid
-		// relying on Telegram update IDs from a previous bot credential.
-		orderBy = "MAX(eligible.id) DESC"
+	// Anchor competing claimers to the first arrival even if a lower Telegram
+	// update_id is inserted while the transaction is in flight.
+	var anchor, id int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat)
+		WHERE bot_id=? AND chat_id=? AND state='pending' ORDER BY id LIMIT 1 FOR UPDATE NOWAIT`, botID, chatID).Scan(&anchor)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, botQueueLockError(err)
 	}
-	// Keep due pending jobs and expired leases in separate branches so each
-	// branch can use its state-specific eligibility index. Grouping here makes
-	// the work proportional to active eligible queue rows, rather than running
-	// a correlated anti-join for every row in the global ordering scan.
-	candidateQuery := `SELECT eligible.chat_id
-		FROM (
-			SELECT chat_id,update_id,id FROM ts_bot_update_queue
-			WHERE bot_id=? AND state='pending' AND not_before<=?
-			UNION ALL
-			SELECT chat_id,update_id,id FROM ts_bot_update_queue
-			WHERE bot_id=? AND state='running' AND lease_until<=?
-		) eligible
-		GROUP BY eligible.chat_id
-		ORDER BY ` + orderBy + `
-		LIMIT ?`
-	candidates, err := query(tx, candidateQuery, botID, at, botID, at, botUpdateClaimChatBatch)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat_order)
+		WHERE bot_id=? AND chat_id=? AND state='running' ORDER BY update_id LIMIT 1 FOR UPDATE NOWAIT`, botID, chatID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		if anchor == 0 {
+			return nil, nil
+		}
+		err = tx.QueryRowContext(ctx, `SELECT id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat_order)
+			WHERE bot_id=? AND chat_id=? AND state='pending' ORDER BY update_id LIMIT 1 FOR UPDATE NOWAIT`, botID, chatID).Scan(&id)
+	}
 	if err != nil {
-		return nil, err
+		return nil, botQueueLockError(err)
 	}
-	if len(candidates) == 0 {
-		return nil, tx.Commit()
+	var updateID, attempts, notBefore, leaseUntil int64
+	var version, botPayload, updatePayload, state string
+	err = tx.QueryRowContext(ctx, `SELECT update_id,credential_version,bot_payload,update_payload,state,attempts,not_before,lease_until
+		FROM ts_bot_update_queue WHERE id=? FOR UPDATE NOWAIT`, id).
+		Scan(&updateID, &version, &botPayload, &updatePayload, &state, &attempts, &notBefore, &leaseUntil)
+	if err != nil {
+		return nil, botQueueLockError(err)
 	}
-
-	var job Row
-	for _, candidate := range candidates {
-		chatID := integer(candidate["chat_id"])
-		// Lock at most the first row in each state for this chat. Reading the
-		// two heads separately uses idx_bot_update_chat_order and avoids sorting
-		// every active row in the chat. The transaction is short; a competing
-		// worker may wait here, then re-reads the committed state before it can
-		// claim a later message.
-		pending, pendingErr := one(tx, `SELECT * FROM ts_bot_update_queue
-			WHERE bot_id=? AND chat_id=? AND state='pending'
-			ORDER BY update_id ASC LIMIT 1 FOR UPDATE`, botID, chatID)
-		if pendingErr != nil {
-			return nil, pendingErr
-		}
-		running, runningErr := one(tx, `SELECT * FROM ts_bot_update_queue
-			WHERE bot_id=? AND chat_id=? AND state='running'
-			ORDER BY update_id ASC LIMIT 1 FOR UPDATE`, botID, chatID)
-		if runningErr != nil {
-			return nil, runningErr
-		}
-
-		// The oldest active update is the only one allowed to run. In
-		// particular, a delayed retry or a live lease still blocks later
-		// messages from the same chat.
-		if pending != nil && (running == nil || integer(pending["update_id"]) < integer(running["update_id"])) {
-			if integer(pending["not_before"]) > at {
-				continue
-			}
-			job = pending
-			break
-		}
-		if running != nil && integer(running["lease_until"]) <= at {
-			job = running
-			break
-		}
+	at := time.Now().UnixMilli()
+	if !(state == "pending" && notBefore <= at || state == "running" && leaseUntil <= at) {
+		return nil, nil
 	}
-	if job == nil {
-		return nil, tx.Commit()
-	}
-	attempts := integer(job["attempts"])
 	if attempts >= botUpdateMaxAttempts {
 		if _, err = tx.ExecContext(ctx, `UPDATE ts_bot_update_queue
-			SET state='dead',lease_until=0,lease_token='',last_error=IF(last_error='','重试次数已达上限',last_error),updated_at=?
-			WHERE id=?`, now(), job["id"]); err != nil {
+			SET state='dead',lease_until=0,lease_token='',last_error=IF(last_error='','重试次数已达上限',last_error),completed_at=?,updated_at=?
+			WHERE id=?`, now(), now(), id); err != nil {
 			return nil, err
 		}
 		return nil, tx.Commit()
@@ -191,16 +190,26 @@ func (a *App) claimBotUpdate(ctx context.Context, botID int64, prioritizeLatest 
 	until := at + botUpdateLease.Milliseconds()
 	if _, err = tx.ExecContext(ctx, `UPDATE ts_bot_update_queue
 		SET state='running',attempts=attempts+1,lease_until=?,lease_token=?,updated_at=? WHERE id=?`,
-		until, token, now(), job["id"]); err != nil {
+		until, token, now(), id); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return catalogMerge(job, Row{
+	return Row{
+		"id": id, "bot_id": botID, "chat_id": chatID, "update_id": updateID,
+		"credential_version": version, "bot_payload": botPayload, "update_payload": updatePayload,
 		"state": "running", "attempts": attempts + 1,
 		"lease_until": until, "lease_token": token,
-	}), nil
+	}, nil
+}
+
+func botQueueLockError(err error) error {
+	var dbErr *mysql.MySQLError
+	if errors.Is(err, sql.ErrNoRows) || errors.As(err, &dbErr) && dbErr.Number == 3572 { // ER_LOCK_NOWAIT
+		return nil
+	}
+	return err
 }
 
 func botUpdateRetryDelay(attempt int64, err error) time.Duration {
@@ -310,48 +319,138 @@ func (a *App) processBotUpdateJob(ctx context.Context, job Row) error {
 	return a.processBotUpdate(ctx, update, snapshot)
 }
 
-func (a *App) runBotUpdateWorker(ctx context.Context, botID int64, worker int) {
-	defer func() {
-		a.setWorkerState("bot_update_queue", Row{"worker_" + fmt.Sprint(worker): "stopped", "heartbeat": time.Now().Unix()})
-	}()
-	ticker := time.NewTicker(150 * time.Millisecond)
-	defer ticker.Stop()
-	prioritizeLatest := worker < botUpdatePriorityWorkerCount
+type botChatResult struct {
+	chatID int64
+	more   bool
+}
+
+// Keep discovery off the workers' completion path: even a slow range read
+// must not pause a chat that has already been admitted to the ready queue.
+func (a *App) discoverBotChats(ctx context.Context, botID int64, batches chan<- []int64) {
+	var lastLog time.Time
+	latest := true
 	for ctx.Err() == nil {
-		job, err := a.claimBotUpdate(ctx, botID, prioritizeLatest)
+		scanCtx, cancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
+		chats, err := a.botUpdateCandidates(scanCtx, botID, latest)
+		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.recordBotQueueClaimError()
+			if time.Since(lastLog) >= time.Minute {
+				log.Printf("Bot queue discovery failed (%T)", err)
+				lastLog = time.Now()
+			}
 			if !waitContext(ctx, time.Second) {
 				return
 			}
 			continue
 		}
-		if job == nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			continue
+		select {
+		case batches <- chats:
+		case <-ctx.Done():
+			return
 		}
-		jobCtx, cancel := context.WithCancel(ctx)
-		renewDone := make(chan error, 1)
-		go func() {
-			renewDone <- a.renewBotUpdateLease(jobCtx, cancel, job)
-		}()
-		err = a.processBotUpdateJobSafely(jobCtx, job)
-		cancel()
-		renewErr := <-renewDone
-		if renewErr != nil && !errors.Is(renewErr, context.Canceled) {
-			err = renewErr
+		latest = !latest
+		if !waitContext(ctx, botUpdatePollInterval) {
+			return
 		}
-		if errors.Is(err, errBotUpdateStaleCredential) {
-			err = nil
-		}
-		if finishErr := a.finishBotUpdate(ctx, job, err); finishErr != nil && !errors.Is(finishErr, context.Canceled) {
-			log.Printf("Bot update queue worker %d could not finalize a job (%T)", worker, finishErr)
-		}
-		a.setWorkerState("bot_update_queue", Row{"worker_" + fmt.Sprint(worker): "running", "heartbeat": time.Now().Unix()})
 	}
+}
+
+// There is only one discovery loop per bot. Its in-memory hints are disposable:
+// a worker takes a durable lease only when free, and MySQL remains authoritative
+// after a restart, a failed attempt or a lost hint.
+func (a *App) dispatchBotUpdates(ctx context.Context, botID int64) {
+	work := make(chan int64)
+	done := make(chan botChatResult, botUpdateWorkerCount)
+	batches := make(chan []int64)
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		a.discoverBotChats(ctx, botID, batches)
+	}()
+	for i := 0; i < botUpdateWorkerCount; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for chatID := range work {
+				more := a.runBotChatTurn(ctx, botID, chatID)
+				select {
+				case done <- botChatResult{chatID, more}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	defer workers.Wait()
+	defer close(work)
+	active := make(map[int64]bool)
+	var ready []int64
+	for ctx.Err() == nil {
+		receive := batches
+		if len(ready) >= botUpdateClaimChatBatch {
+			receive = nil
+		}
+		var send chan int64
+		var next int64
+		if len(ready) > 0 {
+			send, next = work, ready[0]
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case chats := <-receive:
+			for _, chatID := range chats {
+				if !active[chatID] {
+					active[chatID] = true
+					ready = append(ready, chatID)
+				}
+			}
+		case send <- next:
+			ready = ready[1:]
+		case result := <-done:
+			if result.more && len(ready) < botUpdateWorkerCount {
+				// A hot chat can drain continuously without another global scan.
+				ready = append(ready, result.chatID)
+			} else {
+				delete(active, result.chatID)
+			}
+		}
+	}
+}
+
+func (a *App) runBotChatTurn(ctx context.Context, botID, chatID int64) bool {
+	job, err := a.claimBotChat(ctx, botID, chatID)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.recordBotQueueClaimError()
+		}
+		return false
+	}
+	if job == nil {
+		return false
+	}
+	jobCtx, cancel := context.WithCancel(ctx)
+	renewDone := make(chan error, 1)
+	go func() {
+		renewDone <- a.renewBotUpdateLease(jobCtx, cancel, job)
+	}()
+	err = a.processBotUpdateJobSafely(jobCtx, job)
+	cancel()
+	renewErr := <-renewDone
+	if renewErr != nil && !errors.Is(renewErr, context.Canceled) {
+		err = renewErr
+	}
+	if errors.Is(err, errBotUpdateStaleCredential) {
+		err = nil
+	}
+	finishErr := a.finishBotUpdate(ctx, job, err)
+	a.recordBotQueueResult(err, finishErr)
+	return finishErr == nil && err == nil
 }
 
 func (a *App) processBotUpdateJobSafely(ctx context.Context, job Row) (err error) {
@@ -392,13 +491,15 @@ func (a *App) RunBotUpdateQueue(ctx context.Context) {
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
 		stopWorkers = cancel
-		for worker := 0; worker < botUpdateWorkerCount; worker++ {
-			workers.Add(1)
-			go func(worker int) {
-				defer workers.Done()
-				a.runBotUpdateWorker(workerCtx, botID, worker)
-			}(worker)
-		}
+		workers.Add(2)
+		go func() {
+			defer workers.Done()
+			a.dispatchBotUpdates(workerCtx, nextBotID)
+		}()
+		go func() {
+			defer workers.Done()
+			a.runBotQueueMonitor(workerCtx, nextBotID)
+		}()
 	}
 	reconcile := func() {
 		credential, err := a.botCredentials()

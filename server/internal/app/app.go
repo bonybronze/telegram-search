@@ -40,6 +40,7 @@ type App struct {
 	TelegramProofDownload func(context.Context, int64, string) ([]byte, error)
 	botDeliveryMu         sync.Mutex
 	botPollingMu          sync.Mutex
+	botQueueHealth        botQueueHealth
 	catalogCacheOnce      sync.Once
 	catalogCache          *catalogCacheState
 	affiliateConfigMu     sync.Mutex
@@ -332,10 +333,15 @@ func (a *App) Register() {
 	a.RegisterBotDelivery()
 	a.RegisterTelegramWebhook()
 	a.Mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		ctx, c := context.WithTimeout(r.Context(), 2*time.Second)
 		defer c()
 		if a.DB.PingContext(ctx) != nil {
 			Fail(w, 503, "数据库暂时不可用")
+			return
+		}
+		if !a.botQueueHealth.healthy(time.Now()) {
+			Fail(w, 503, "机器人消息队列暂时不可用")
 			return
 		}
 		JSON(w, Row{"status": "ok", "backend": "go", "database": "mysql", "time": now()})

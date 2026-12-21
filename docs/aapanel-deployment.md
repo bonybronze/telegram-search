@@ -78,3 +78,9 @@ curl -fsS https://idcso.iid.hk/healthz
 包含 `030_catalog_scale` 的版本同样需要先构建、执行 `migrate`，再重启服务。此迁移增加搜索筛选索引、帖子范围生成列、目录版本和共享缓存表，不修改资源正文。生成列和索引的首次建立可能重建资源表，应在低峰期预留时间和磁盘空间；重复执行保留资源、版本与缓存。缓存不依赖 Redis，资源与搜索索引提交时会同步递增目录版本。旧 PHP 采集程序和手写 SQL 不经过 Go 的失效流程，不应继续混用。百万条验收、查询边界与缓存监控见[搜索性能与验收](search-performance.md)。
 
 包含 `031_bot_submission_batches` 的版本在构建后、重启前执行新二进制的 `migrate`。此迁移仅增加私聊批量收录的逐项检查点表与清理索引；重复升级保留已有结果。批量消息每行一个 Telegram 链接，一次最多 20 项，使用现有持久更新队列处理，无需新增 worker 服务。详见[私聊批量收录](bot-interaction-policy.md#私聊批量收录)。
+
+## Webhook 队列巡检
+
+上线前确认已执行 `034_bot_update_queue_scale`，旧安装请先执行 `migrate`。队列依赖 `026` 和 `034` 的索引。每个机器人统一发现可领取的会话，8 个消费者分群处理。同群始终检查正在运行的租约和最早待处理消息；遇到锁争用、延迟重试时只让该群等待。不要用清空队列、批量改为 `done` 或删除 Webhook 的办法处理积压。
+
+`all` 模式下可用 `/healthz` 监控队列。每 15 秒采样，连续 3 次探测失败、探测超过 60 秒未刷新，或存在可领取消息却持续 2 分钟没有处理结果落库时返回 HTTP 503。单纯积压但仍在处理时保持 200，检查项目日志中的 `Bot queue monitor`：`oldest_due_s` 是最久已到期等待秒数，`pending_cap10000` 和 `expired_cap10000` 各最多统计 10000 条，`last_15s_ok`、`failed`、`claim_errors`、`finish_errors` 为上一采样周期计数。`Bot group start` 的 `sent=true` 表示 Telegram 已接受群面板发送请求。HTTP 200 或队列 `done` 本身不代表回复成功。

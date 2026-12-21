@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,6 +72,16 @@ func (a *App) botGroupStart(ctx context.Context, m Row, botID int64) error {
 	}
 	params := catalogMerge(replyContext(m), Row{"chat_id": chat["id"], "text": "群搜索与安全管理\n\n" + status + "\n支持广告拦截、新人验证、欢迎语、定时群发和关键词回复。\n\n群主和当前管理员可以配置群管自动化。", "reply_markup": a.groupPanelMarkup(ctx, botID, chat, group), "link_preview_options": Row{"is_disabled": true}})
 	err = a.sendGroupPanelMessage(ctx, botID, params)
+	// A terminal Telegram rejection can still complete the queue item. Log
+	// delivery separately without recording a message, username or chat ID.
+	if updateID := integer(m["_update_id"]); updateID > 0 {
+		var te *TelegramError
+		code := 0
+		if errors.As(err, &te) {
+			code = te.Code
+		}
+		log.Printf("Bot group start: update=%d sent=%t telegram_error=%d", updateID, err == nil, code)
+	}
 	return err
 }
 
