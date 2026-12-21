@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	botUpdateClaimChatBatch = 64
 	// Queue jobs may perform one or more Telegram API calls. Keep enough
 	// consumers to drain a burst while the per-chat anti-reordering predicate
 	// still guarantees sequential handling for each conversation.
@@ -87,9 +88,15 @@ func (a *App) botQueueStatus(botID int64) Row {
 }
 
 // claimBotUpdate claims the oldest eligible update by default. Passing true
-// enables the fast lane, which chooses the newest eligible chat head first so
-// a newly-active private chat is not blocked behind unrelated historical
-// backlog. The per-chat anti-reordering predicate remains in both paths.
+// enables the fast lane, which chooses the newest eligible chat first so a
+// newly-active private chat is not blocked behind unrelated historical
+// backlog.
+//
+// Candidate discovery is bounded by distinct chats. The previous query ran a
+// correlated anti-join for every queue row visited by the global ordering
+// scan, which became expensive with a large queue history. We now select a
+// bounded set of active chats, then use the chat/state indexes to lock and
+// inspect only the oldest pending and running row for each chat.
 //
 // The variadic argument preserves the original call signature for tests and
 // other callers while allowing workers to opt into the fast lane.
@@ -103,37 +110,70 @@ func (a *App) claimBotUpdate(ctx context.Context, botID int64, prioritizeLatest 
 	}
 	defer tx.Rollback()
 	at := time.Now().UnixMilli()
-	orderBy := "q.update_id ASC"
+	orderBy := "MIN(eligible.update_id) ASC"
 	if len(prioritizeLatest) > 0 && prioritizeLatest[0] {
 		// Queue IDs are monotonically allocated at enqueue time and avoid
 		// relying on Telegram update IDs from a previous bot credential.
-		orderBy = "q.id DESC"
+		orderBy = "MAX(eligible.id) DESC"
 	}
-	pendingQuery := `SELECT q.* FROM ts_bot_update_queue q
-		WHERE q.bot_id=? AND q.state='pending' AND q.not_before<=?
-		AND NOT EXISTS (
-			SELECT 1 FROM ts_bot_update_queue older
-			WHERE older.bot_id=q.bot_id AND older.chat_id=q.chat_id AND older.update_id<q.update_id
-				AND older.state IN ('pending','running')
-		)
-		ORDER BY ` + orderBy + ` LIMIT 1 FOR UPDATE SKIP LOCKED`
-	job, err := one(tx, pendingQuery, botID, at)
-	if err == nil && job == nil {
-		// Keep pending and expired leases in separate statements. The previous
-		// OR predicate made MySQL scan a large part of completed queue history
-		// before applying the state filters.
-		leaseQuery := `SELECT q.* FROM ts_bot_update_queue q
-			WHERE q.bot_id=? AND q.state='running' AND q.lease_until<=?
-			AND NOT EXISTS (
-				SELECT 1 FROM ts_bot_update_queue older
-				WHERE older.bot_id=q.bot_id AND older.chat_id=q.chat_id AND older.update_id<q.update_id
-					AND older.state IN ('pending','running')
-			)
-			ORDER BY ` + orderBy + ` LIMIT 1 FOR UPDATE SKIP LOCKED`
-		job, err = one(tx, leaseQuery, botID, at)
-	}
+	// Keep due pending jobs and expired leases in separate branches so each
+	// branch can use its state-specific eligibility index. Grouping here makes
+	// the work proportional to active eligible queue rows, rather than running
+	// a correlated anti-join for every row in the global ordering scan.
+	candidateQuery := `SELECT eligible.chat_id
+		FROM (
+			SELECT chat_id,update_id,id FROM ts_bot_update_queue
+			WHERE bot_id=? AND state='pending' AND not_before<=?
+			UNION ALL
+			SELECT chat_id,update_id,id FROM ts_bot_update_queue
+			WHERE bot_id=? AND state='running' AND lease_until<=?
+		) eligible
+		GROUP BY eligible.chat_id
+		ORDER BY ` + orderBy + `
+		LIMIT ?`
+	candidates, err := query(tx, candidateQuery, botID, at, botID, at, botUpdateClaimChatBatch)
 	if err != nil {
 		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, tx.Commit()
+	}
+
+	var job Row
+	for _, candidate := range candidates {
+		chatID := integer(candidate["chat_id"])
+		// Lock at most the first row in each state for this chat. Reading the
+		// two heads separately uses idx_bot_update_chat_order and avoids sorting
+		// every active row in the chat. The transaction is short; a competing
+		// worker may wait here, then re-reads the committed state before it can
+		// claim a later message.
+		pending, pendingErr := one(tx, `SELECT * FROM ts_bot_update_queue
+			WHERE bot_id=? AND chat_id=? AND state='pending'
+			ORDER BY update_id ASC LIMIT 1 FOR UPDATE`, botID, chatID)
+		if pendingErr != nil {
+			return nil, pendingErr
+		}
+		running, runningErr := one(tx, `SELECT * FROM ts_bot_update_queue
+			WHERE bot_id=? AND chat_id=? AND state='running'
+			ORDER BY update_id ASC LIMIT 1 FOR UPDATE`, botID, chatID)
+		if runningErr != nil {
+			return nil, runningErr
+		}
+
+		// The oldest active update is the only one allowed to run. In
+		// particular, a delayed retry or a live lease still blocks later
+		// messages from the same chat.
+		if pending != nil && (running == nil || integer(pending["update_id"]) < integer(running["update_id"])) {
+			if integer(pending["not_before"]) > at {
+				continue
+			}
+			job = pending
+			break
+		}
+		if running != nil && integer(running["lease_until"]) <= at {
+			job = running
+			break
+		}
 	}
 	if job == nil {
 		return nil, tx.Commit()

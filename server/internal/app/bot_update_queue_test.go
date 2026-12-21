@@ -165,6 +165,82 @@ func TestBotUpdateQueueClaimDoesNotDuplicateConcurrentClaimsMySQL(t *testing.T) 
 	}
 }
 
+func TestBotUpdateQueueClaimSameChatHasOneActiveHeadMySQL(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	const botID = int64(9053974590)
+	const workers = 16
+	rows := []Row{
+		queueFixtureRow(botID, 350_001, 1_050, "pending"),
+		queueFixtureRow(botID, 350_002, 1_050, "pending"),
+		queueFixtureRow(botID, 350_003, 1_050, "pending"),
+	}
+	insertBotUpdateQueueRows(t, app, rows)
+
+	claimRound := func(wantUpdateID int64) Row {
+		t.Helper()
+		start := make(chan struct{})
+		results := make(chan Row, workers)
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				job, err := app.claimBotUpdate(context.Background(), botID, true)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if job != nil {
+					results <- job
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+		close(errs)
+		for err := range errs {
+			t.Fatal("concurrent same-chat claim failed:", err)
+		}
+		claimed := make([]Row, 0, 1)
+		for job := range results {
+			claimed = append(claimed, job)
+		}
+		if len(claimed) != 1 {
+			t.Fatalf("same chat produced %d simultaneous claims, want exactly one", len(claimed))
+		}
+		if got := integer(claimed[0]["update_id"]); got != wantUpdateID {
+			t.Fatalf("same-chat claim update_id=%d, want head %d", got, wantUpdateID)
+		}
+		return claimed[0]
+	}
+
+	first := claimRound(350_001)
+	var running, pending int
+	if err := app.DB.QueryRow(`SELECT
+		SUM(state='running'),SUM(state='pending')
+		FROM ts_bot_update_queue WHERE bot_id=? AND chat_id=?`, botID, 1_050).Scan(&running, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if running != 1 || pending != 2 {
+		t.Fatalf("same-chat states after first claim: running=%d pending=%d", running, pending)
+	}
+	if err := app.finishBotUpdate(context.Background(), first, nil); err != nil {
+		t.Fatal("finish first same-chat head:", err)
+	}
+
+	second := claimRound(350_002)
+	if err := app.finishBotUpdate(context.Background(), second, nil); err != nil {
+		t.Fatal("finish second same-chat head:", err)
+	}
+	third := claimRound(350_003)
+	if err := app.finishBotUpdate(context.Background(), third, nil); err != nil {
+		t.Fatal("finish third same-chat head:", err)
+	}
+}
+
 func TestBotUpdateQueueClaimIgnoresDelayedRetry(t *testing.T) {
 	app := newCatalogKeywordSearchFixture(t)
 	const botID = int64(9053974590)
