@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -209,5 +210,77 @@ func TestCatalogKeywordWeightsAndLimits(t *testing.T) {
 	}
 	if groups := catalogQuerySearchGroups("HK 香港 Hong Kong"); len(groups) != 1 || !slices.Contains(groups[0], "~hong-kong") {
 		t.Errorf("aliases should share one concept group: %v", groups)
+	}
+}
+
+func TestCatalogQueryBroadeningGroup(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		group int
+	}{
+		{"香港服务器", 1},
+		{"香港 VPS", 1},
+		{"服务器", -1},
+		{"香港安全CDN", -1},
+		{"香港日本服务器", 2},
+		{"香港日本服务器CDN", -1},
+	} {
+		if got := catalogQueryBroadeningGroup(tc.query); got != tc.group {
+			t.Errorf("broadening group for %q = %d, want %d (groups=%v)", tc.query, got, tc.group, catalogQuerySearchGroups(tc.query))
+		}
+	}
+}
+
+func TestCatalogBroadeningUsesSeparatePostingFallback(t *testing.T) {
+	statement, args, indexed := searchCandidateStatement(
+		"香港服务器",
+		"r.status=? AND r.category_id=?",
+		[]any{"published", int64(7)},
+		true,
+	)
+	if !indexed {
+		t.Fatal("composite query should use the term index")
+	}
+	if strings.Contains(strings.ToUpper(statement), "LEFT JOIN") {
+		t.Fatal("broadening must not turn the resource table into the outer join driver")
+	}
+	if strings.Count(statement, "UNION ALL") != 2 {
+		t.Fatalf("broadening should have full, fallback, and backfill branches: %s", statement)
+	}
+	if !strings.Contains(statement, "f STRAIGHT_JOIN ts_resources r") ||
+		!strings.Contains(statement, "GROUP BY resource_id") ||
+		!strings.Contains(statement, "NOT (EXISTS") {
+		t.Fatalf("fallback should read grouped category postings and exclude complete matches: %s", statement)
+	}
+	if got := strings.Count(statement, "?"); got != len(args) {
+		t.Fatalf("statement has %d placeholders but %d bindings", got, len(args))
+	}
+	if !strings.Contains(statement, "+10000 AS relevance") {
+		t.Fatal("full intersections should rank before category-only fallback results")
+	}
+
+	keyword := "香港服务器"
+	like := catalogLike(keyword)
+	phraseArgs := []any{keyword, like, like, like}
+	groups := catalogQuerySearchGroups(keyword)
+	wantArgs := append([]any{}, phraseArgs...)
+	for _, group := range []int{0, 1} {
+		for _, term := range groups[group] {
+			wantArgs = append(wantArgs, term)
+		}
+	}
+	wantArgs = append(wantArgs, "published", int64(7))
+	wantArgs = append(wantArgs, phraseArgs...)
+	for _, term := range groups[1] {
+		wantArgs = append(wantArgs, term)
+	}
+	wantArgs = append(wantArgs, "published", int64(7))
+	for _, term := range groups[0] {
+		wantArgs = append(wantArgs, term)
+	}
+	wantArgs = append(wantArgs, phraseArgs...)
+	wantArgs = append(wantArgs, "published", int64(7), like, like, like)
+	if !reflect.DeepEqual(args, wantArgs) {
+		t.Fatalf("branch binding order changed:\n got %#v\nwant %#v", args, wantArgs)
 	}
 }

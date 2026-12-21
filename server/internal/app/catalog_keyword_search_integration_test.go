@@ -166,3 +166,43 @@ func TestCatalogKeywordSearchMySQL(t *testing.T) {
 		assertCatalogKeywordResultIDs(t, searchCatalogKeywords(t, app, catalogMerge(query, Row{"search_token": before["search_token"]})), literal)
 	})
 }
+
+func TestCatalogCompositeKeywordSearchBroadensCategory(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	generic := seedCatalogKeywordResource(t, app, Row{"title": "服务器资源交流群"}, true)
+	full := seedCatalogKeywordResource(t, app, Row{"title": "香港服务器交流"}, true)
+	subtype := seedCatalogKeywordResource(t, app, Row{"title": "独立服务器"}, true)
+	locationOnly := seedCatalogKeywordResource(t, app, Row{"title": "香港网络交流"}, true)
+	seedCatalogKeywordResource(t, app, Row{"title": "HK CDN"}, true)
+
+	first := searchCatalogKeywords(t, app, Row{"q": "香港服务器", "page_size": 1})
+	assertCatalogKeywordResultIDs(t, first, full)
+	if integer(first["total"]) != 3 || !boolean(first["has_more"]) {
+		t.Fatalf("composite query should include full and category-only matches, not location-only matches: %#v", first)
+	}
+
+	paged := catalogMerge(Row{"q": "香港服务器", "page_size": 1}, Row{"search_token": first["search_token"]})
+	remaining := []int64{}
+	firstIDs := catalogKeywordResultIDs(first)
+	for page := int64(2); page <= 3; page++ {
+		result := searchCatalogKeywords(t, app, catalogMerge(paged, Row{"page": page}))
+		remaining = append(remaining, catalogKeywordResultIDs(result)...)
+	}
+	slices.Sort(remaining)
+	wantRemaining := []int64{generic, subtype}
+	slices.Sort(wantRemaining)
+	if !slices.Equal(remaining, wantRemaining) {
+		t.Fatalf("composite category fallback pages = %v, want %v", remaining, wantRemaining)
+	}
+	if slices.Contains(remaining, locationOnly) || slices.Contains(firstIDs, locationOnly) {
+		t.Fatalf("location-only resource %d should not match the server fallback", locationOnly)
+	}
+
+	unsafe := seedCatalogKeywordResource(t, app, Row{"title": "香港安全 CDN"}, true)
+	plainCDN := seedCatalogKeywordResource(t, app, Row{"title": "香港 CDN"}, true)
+	result := searchCatalogKeywords(t, app, Row{"q": "香港安全CDN", "page_size": 10})
+	assertCatalogKeywordResultIDs(t, result, unsafe)
+	if integer(result["total"]) != 1 || slices.Contains(catalogKeywordResultIDs(result), plainCDN) {
+		t.Fatalf("unknown qualifier was incorrectly broadened: %#v", result)
+	}
+}

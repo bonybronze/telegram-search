@@ -342,3 +342,42 @@ func catalogQuerySearchGroups(keyword string) [][]string {
 	}
 	return groups
 }
+
+// A location + one known resource concept is a useful broad query. Keep the
+// full intersection as the strongest match, but allow the resource concept on
+// its own as a lower-ranked fallback (for example, "香港服务器" also finds
+// resources tagged only "服务器"). Unknown qualifiers deliberately disable
+// broadening, so "香港安全CDN" still requires all three concepts.
+func catalogQueryBroadeningGroup(keyword string) int {
+	tokens := catalogKeywordTokens(catalogKeywordRunes(keyword))
+	if len(tokens) < 2 {
+		return -1
+	}
+
+	hasLocation := false
+	category := ""
+	for _, token := range tokens {
+		if token.key == "" {
+			return -1
+		}
+		switch token.key {
+		case "hong-kong", "singapore", "japan", "taiwan":
+			hasLocation = true
+		default:
+			if category != "" && category != token.key {
+				return -1
+			}
+			category = token.key
+		}
+	}
+	if !hasLocation || category == "" {
+		return -1
+	}
+
+	for i, group := range catalogQuerySearchGroups(keyword) {
+		if slices.Contains(group, "~"+category) {
+			return i
+		}
+	}
+	return -1
+}

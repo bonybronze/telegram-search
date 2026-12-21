@@ -133,6 +133,7 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 		// Intersect single-term posting lists by primary-key joins. Only an
 		// actual alias group needs aggregation; a common Chinese query must
 		// not create a resource x concept GROUP BY intermediate table.
+		broadenGroup := catalogQueryBroadeningGroup(keyword)
 		joins := make([]string, 0, len(groups))
 		weights := make([]string, 0, len(groups))
 		indexArgs := append([]any{}, phraseArgs...)
@@ -152,12 +153,80 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 			joins = append(joins, "JOIN (SELECT resource_id,MAX(weight) AS weight FROM ts_resource_search_terms WHERE term IN ("+strings.Join(marks, ",")+") GROUP BY resource_id) "+alias+" ON "+alias+".resource_id=r.id")
 		}
 		indexArgs = append(indexArgs, args...)
+
+		relevance := "(" + phraseScore + ")+" + strings.Join(weights, "+")
+		if broadenGroup >= 0 {
+			// Keep all complete intersections ahead of phrase-ranked fallback
+			// hits, even when the latter title is an exact phrase match.
+			relevance += "+10000"
+		}
+		indexed := `SELECT r.id, ` + relevance + ` AS relevance
+			FROM ts_resources r ` + strings.Join(joins, " ") + `
+			WHERE ` + where
+		if broadenGroup < 0 {
+			indexArgs = append(indexArgs, phraseArgs...)
+			indexArgs = append(indexArgs, args...)
+			indexArgs = append(indexArgs, matchArgs...)
+			return indexed + `
+			UNION ALL
+			SELECT r.id, ` + phraseScore + `
+			FROM ts_resource_search_state s JOIN ts_resources r ON r.id>s.last_resource_id
+			WHERE s.id=1 AND ` + where + ` AND ` + phraseMatch + `
+			  AND NOT EXISTS (
+				SELECT 1 FROM ts_resource_search_terms t WHERE t.term=X'' AND t.resource_id=r.id
+			  )`, indexArgs, true
+		}
+
+		// Full intersections and broad category-only results must be separate
+		// branches. A LEFT JOIN starting at ts_resources can turn a selective
+		// posting-list lookup into a scan of the whole catalog.
+		fallbackGroup := groups[broadenGroup]
+		fallbackMarks := make([]string, 0, len(fallbackGroup))
+		fallbackArgs := append([]any{}, phraseArgs...)
+		for _, term := range fallbackGroup {
+			fallbackMarks = append(fallbackMarks, "CAST(? AS BINARY)")
+			fallbackArgs = append(fallbackArgs, term)
+		}
+
+		fullMatchChecks := make([]string, 0, len(groups)-1)
+		fullMatchArgs := make([]any, 0, len(groups))
+		for i, group := range groups {
+			if i == broadenGroup {
+				continue
+			}
+			marks := make([]string, 0, len(group))
+			for _, term := range group {
+				marks = append(marks, "CAST(? AS BINARY)")
+				fullMatchArgs = append(fullMatchArgs, term)
+			}
+			fullMatchChecks = append(fullMatchChecks, "EXISTS (SELECT 1 FROM ts_resource_search_terms x"+str(i+
+				1)+" WHERE x"+str(i+1)+".resource_id=r.id AND x"+str(i+1)+".term IN ("+strings.Join(marks, ",")+"))")
+		}
+		fallbackWhere := where
+		if len(fullMatchChecks) > 0 {
+			fallbackWhere += " AND NOT (" + strings.Join(fullMatchChecks, " AND ") + ")"
+		}
+		fallbackArgs = append(fallbackArgs, args...)
+		fallbackArgs = append(fallbackArgs, fullMatchArgs...)
+
+		fallback := `SELECT r.id, (` + phraseScore + `)+f.weight AS relevance
+			FROM (
+				SELECT resource_id,MAX(weight) AS weight
+				FROM ts_resource_search_terms
+				WHERE term IN (` + strings.Join(fallbackMarks, ",") + `)
+				GROUP BY resource_id
+			) f STRAIGHT_JOIN ts_resources r ON r.id=f.resource_id
+			WHERE ` + fallbackWhere
+
+		// The trailing phrase branch serves resources not yet covered by the
+		// search-term backfill. Keep it disjoint from all indexed documents.
+		indexArgs = append(indexArgs, fallbackArgs...)
 		indexArgs = append(indexArgs, phraseArgs...)
 		indexArgs = append(indexArgs, args...)
 		indexArgs = append(indexArgs, matchArgs...)
-		return `SELECT r.id, (` + phraseScore + `)+` + strings.Join(weights, "+") + ` AS relevance
-			FROM ts_resources r ` + strings.Join(joins, " ") + `
-			WHERE ` + where + `
+		return indexed + `
+			UNION ALL
+			` + fallback + `
 			UNION ALL
 			SELECT r.id, ` + phraseScore + `
 			FROM ts_resource_search_state s JOIN ts_resources r ON r.id>s.last_resource_id
