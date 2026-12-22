@@ -321,7 +321,13 @@ func broadSearchStatements(keyword, where string, args []any) []broadSearchState
 	fallbackMarks := []string{"CAST(? AS BINARY)"}
 	fallbackArgs = append(fallbackArgs, categoryTerm)
 	fallbackArgs = append(fallbackArgs, args...)
-	fallback := `SELECT r.id, (` + searchPhraseScoreSQL + `)+h0.weight AS relevance
+	// The fallback is intentionally category-only. Applying the full-text
+	// phrase score to thousands of broad-category rows forces MySQL to read
+	// long title/tag/description columns and can recreate the timeout that
+	// this branch is meant to avoid. The exact location+category branch above
+	// still receives phrase ranking; broad matches remain deterministic by
+	// indexed weight and resource id.
+	fallback := `SELECT r.id, h0.weight AS relevance
 		FROM (
 			SELECT resource_id,weight
 			FROM ts_resource_search_terms
