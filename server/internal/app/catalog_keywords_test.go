@@ -231,6 +231,120 @@ func TestCatalogQueryBroadeningGroup(t *testing.T) {
 	}
 }
 
+func TestCatalogQuerySplitsCompositePhrases(t *testing.T) {
+	tests := []struct {
+		name         string
+		query        string
+		wantGroups   int
+		wantBroaden  bool
+		wantConcepts []string
+	}{
+		{
+			name:         "adjacent Chinese location and category",
+			query:        "香港服务器",
+			wantGroups:   2,
+			wantBroaden:  true,
+			wantConcepts: []string{"~hong-kong", "~server"},
+		},
+		{
+			name:         "traditional spelling with punctuation",
+			query:        "香港、伺服器",
+			wantGroups:   2,
+			wantBroaden:  true,
+			wantConcepts: []string{"~hong-kong", "~server"},
+		},
+		{
+			name:         "Chinese location and Latin category",
+			query:        "香港 VPS",
+			wantGroups:   2,
+			wantBroaden:  true,
+			wantConcepts: []string{"~hong-kong", "~vps"},
+		},
+		{
+			name:         "Latin location and Chinese category",
+			query:        "Hong Kong服务器",
+			wantGroups:   2,
+			wantBroaden:  true,
+			wantConcepts: []string{"~hong-kong", "~server"},
+		},
+		{
+			name:         "extra Chinese qualifier stays required",
+			query:        "香港服务器租用",
+			wantGroups:   3,
+			wantBroaden:  false,
+			wantConcepts: []string{"~hong-kong", "~server"},
+		},
+		{
+			name:         "multiple locations and a category",
+			query:        "香港日本服务器",
+			wantGroups:   3,
+			wantBroaden:  true,
+			wantConcepts: []string{"~hong-kong", "~japan", "~server"},
+		},
+		{
+			name:         "multiple categories cannot broaden",
+			query:        "香港VPS服务器",
+			wantGroups:   3,
+			wantBroaden:  false,
+			wantConcepts: []string{"~hong-kong", "~vps", "~server"},
+		},
+		{
+			name:         "mixed alphanumeric qualifier",
+			query:        "香港VPS2核",
+			wantGroups:   3,
+			wantBroaden:  false,
+			wantConcepts: []string{"~hong-kong"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			groups := catalogQuerySearchGroups(tc.query)
+			if len(groups) != tc.wantGroups {
+				t.Fatalf("query groups=%v (%d), want %d", groups, len(groups), tc.wantGroups)
+			}
+			if got := catalogQueryBroadeningGroup(tc.query) >= 0; got != tc.wantBroaden {
+				t.Fatalf("broadening=%t, want %t; groups=%v", got, tc.wantBroaden, groups)
+			}
+			for _, concept := range tc.wantConcepts {
+				if !slices.ContainsFunc(groups, func(group []string) bool { return slices.Contains(group, concept) }) {
+					t.Errorf("concept %q missing from query groups %v", concept, groups)
+				}
+			}
+		})
+	}
+}
+
+func TestCatalogQueryNormalizationKeepsEquivalentSplit(t *testing.T) {
+	queries := []string{
+		"香港服务器",
+		"香港 服务器",
+		"香港/服务器",
+		"香港—服务器",
+		"香港\t伺服器",
+		"香港\u3000服務器",
+	}
+	want := catalogQuerySearchGroups(queries[0])
+	concepts := func(groups [][]string) []string {
+		out := []string{}
+		for _, group := range groups {
+			for _, term := range group {
+				if strings.HasPrefix(term, "~") {
+					out = append(out, term)
+					break
+				}
+			}
+		}
+		return out
+	}
+	wantConcepts := concepts(want)
+	for _, query := range queries[1:] {
+		got := catalogQuerySearchGroups(query)
+		if len(got) != len(want) || !reflect.DeepEqual(concepts(got), wantConcepts) {
+			t.Errorf("query %q split differently: got %v, want concepts %v", query, got, wantConcepts)
+		}
+	}
+}
+
 func TestCatalogBroadeningUsesSeparatePostingFallback(t *testing.T) {
 	statement, args, indexed := searchCandidateStatement(
 		"香港服务器",

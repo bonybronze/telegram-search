@@ -100,7 +100,11 @@ func (a *App) catalogCacheState() *catalogCacheState {
 }
 
 func (s *catalogCacheState) remember(key string, payload []byte, expires time.Time) {
-	if len(payload) > catalogCacheBytes/4 || !expires.After(time.Now()) {
+	now := time.Now()
+	// Keep a recently expired successful payload for the stale-on-timeout
+	// grace window. It is never returned as a normal fresh hit; stale() only
+	// serves it when the same-generation database fill times out.
+	if len(payload) > catalogCacheBytes/4 || !expires.Add(catalogCacheStaleGrace).After(now) {
 		return
 	}
 	if old, ok := s.entries[key]; ok {
@@ -110,7 +114,7 @@ func (s *catalogCacheState) remember(key string, payload []byte, expires time.Ti
 	// Evict expired entries first; arbitrary eviction is sufficient for the
 	// remaining bounded hot-query cache and avoids another lock on each hit.
 	for existing, entry := range s.entries {
-		if !entry.expires.After(time.Now()) {
+		if !entry.expires.Add(catalogCacheStaleGrace).After(now) {
 			s.bytes -= len(entry.payload)
 			delete(s.entries, existing)
 		}

@@ -13,10 +13,13 @@ import (
 )
 
 const (
-	searchWindowLimit         = 5000
-	searchCountProbeLimit     = searchWindowLimit + 1
-	searchCountProbeBudget    = 2 * time.Second
-	searchResourceFilterBatch = 500
+	searchWindowLimit      = 5000
+	searchCountProbeLimit  = searchWindowLimit + 1
+	searchCountProbeBudget = 2 * time.Second
+	// Verify at most one bounded posting window. Splitting this into many
+	// 500-row PK probes makes a broad concept (for example "~server") spend
+	// the whole five-second cold-search budget on round trips.
+	searchResourceFilterBatch = searchWindowLimit
 	searchPhraseScoreSQL      = `CASE WHEN r.title=? THEN 3000
 		WHEN r.title LIKE ? ESCAPE '!' THEN 2000
 		WHEN r.tags LIKE ? ESCAPE '!' THEN 1000
@@ -433,14 +436,18 @@ func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keywor
 			filterArgs = append(filterArgs, id)
 		}
 		filterArgs = append(filterArgs, args...)
-		// This branch filters at most one posting window (5,000 IDs).
-		// Probe through the primary key in small batches; this is more
-		// predictable than one 5,000-value IN-list on a large catalog.
-		batchCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-		rows, queryErr := tx.QueryContext(batchCtx, "SELECT /*+ MAX_EXECUTION_TIME(700) */ r.id FROM ts_resources r FORCE INDEX (PRIMARY) WHERE r.id IN ("+strings.Join(marks, ",")+") AND "+where, filterArgs...)
+		// This branch filters at most one posting window (5,000 IDs) through
+		// the primary key. Keeping it as one bounded lookup avoids ten
+		// sequential round trips for a broad category.
+		// The request has a five-second cold-fill budget. Leave enough room for
+		// MySQL to finish a single 5,000-ID primary-key probe on a busy
+		// production table, while still preventing an individual probe from
+		// monopolizing the connection.
+		batchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		rows, queryErr := tx.QueryContext(batchCtx, "SELECT /*+ MAX_EXECUTION_TIME(1800) */ r.id FROM ts_resources r FORCE INDEX (PRIMARY) WHERE r.id IN ("+strings.Join(marks, ",")+") AND "+where, filterArgs...)
 		if queryErr != nil {
 			cancel()
-			if isSearchTimeoutError(queryErr) && len(allowed) > 0 {
+			if isSearchTimeoutError(queryErr) {
 				partial = true
 				break
 			}
@@ -459,7 +466,7 @@ func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keywor
 		_ = rows.Close()
 		cancel()
 		if queryErr != nil {
-			if isSearchTimeoutError(queryErr) && len(allowed) > 0 {
+			if isSearchTimeoutError(queryErr) {
 				partial = true
 				break
 			}
@@ -505,6 +512,12 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 				return nil, boundedErr
 			}
 			if err = tx.Commit(); err != nil {
+				// A read-only bounded result is still useful if the outer
+				// deadline fired while committing. Do not turn an already
+				// computed candidate window into a user-visible 503.
+				if ctx.Err() != nil {
+					return bounded, nil
+				}
 				return nil, err
 			}
 			return bounded, nil
