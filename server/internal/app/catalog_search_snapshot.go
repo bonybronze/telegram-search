@@ -314,11 +314,12 @@ func broadSearchStatements(keyword, where string, args []any) []broadSearchState
 		ORDER BY relevance DESC,r.id DESC LIMIT ` + str(searchWindowLimit)
 
 	fallbackArgs := append([]any{}, phraseArgs...)
-	fallbackMarks := make([]string, 0, len(groups[broadenGroup]))
-	for _, term := range groups[broadenGroup] {
-		fallbackMarks = append(fallbackMarks, "CAST(? AS BINARY)")
-		fallbackArgs = append(fallbackArgs, term)
-	}
+	// Use the normalized concept posting for the broad fallback. The raw
+	// Chinese alias (e.g. "服务器") can be an enormous posting list; the
+	// normalized "~server" term preserves the category match without making
+	// MySQL scan every alias row before the LIMIT.
+	fallbackMarks := []string{"CAST(? AS BINARY)"}
+	fallbackArgs = append(fallbackArgs, categoryTerm)
 	fallbackArgs = append(fallbackArgs, args...)
 	fallback := `SELECT r.id, (` + searchPhraseScoreSQL + `)+h0.weight AS relevance
 		FROM ts_resource_search_terms h0 STRAIGHT_JOIN ts_resources r
