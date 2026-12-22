@@ -86,3 +86,13 @@ func TestSearchQueryIdentity(t *testing.T) {
 		t.Fatal("equivalent Bot query changed its snapshot identity")
 	}
 }
+
+func TestIntersectSearchPostingIDsIsBoundedAndNewestFirst(t *testing.T) {
+	left := map[int64]int{1: 1, 9: 2, 42: 3, 100: 4}
+	right := map[int64]int{2: 1, 9: 8, 42: 5, 700: 1}
+	got := intersectSearchPostingIDs(left, right)
+	want := []int64{42, 9}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("intersection = %v, want %v", got, want)
+	}
+}

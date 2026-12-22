@@ -49,6 +49,8 @@ type App struct {
 	botWebhookReceipts    botWebhookReceiptHealth
 	catalogCacheOnce      sync.Once
 	catalogCache          *catalogCacheState
+	searchSnapshotMu      sync.Mutex
+	searchSnapshots       map[string]searchSnapshotEntry
 	affiliateConfigMu     sync.Mutex
 	affiliateConfig       affiliateSearchConfigCache
 }

@@ -24,8 +24,19 @@ const (
 		WHEN r.title LIKE ? ESCAPE '!' THEN 2000
 		WHEN r.tags LIKE ? ESCAPE '!' THEN 1000
 		WHEN r.description LIKE ? ESCAPE '!' THEN 100 ELSE 0 END`
-	searchPhraseMatchSQL = `(r.title LIKE ? ESCAPE '!' OR r.tags LIKE ? ESCAPE '!' OR r.description LIKE ? ESCAPE '!')`
+	searchPhraseMatchSQL     = `(r.title LIKE ? ESCAPE '!' OR r.tags LIKE ? ESCAPE '!' OR r.description LIKE ? ESCAPE '!')`
+	searchLocalSnapshotLimit = 256
 )
+
+// searchSnapshotEntry keeps a short-lived in-process copy of a snapshot. It
+// is used only when MySQL is temporarily unable to persist or read the
+// pagination token; normal snapshots remain durable in ts_search_snapshots.
+// The bounded map prevents a burst of cold searches from growing memory
+// without limit.
+type searchSnapshotEntry struct {
+	snapshot Row
+	expires  time.Time
+}
 
 type cachedSearchCandidate struct {
 	ID        int64 `json:"id"`
@@ -119,15 +130,76 @@ func (a *App) readSearchSnapshot(token, queryHash string) (Row, error) {
 	}
 	snapshot, err := one(a.DB, "SELECT * FROM ts_search_snapshots WHERE token_hash=?", hash(token))
 	if err != nil {
+		if local, ok := a.readLocalSearchSnapshot(token, queryHash); ok {
+			return local, nil
+		}
 		return nil, err
 	}
 	if snapshot == nil || expired(snapshot["expires_at"]) {
+		if local, ok := a.readLocalSearchSnapshot(token, queryHash); ok {
+			return local, nil
+		}
 		return nil, catalogErr(410, "搜索结果已过期，请重新搜索。")
 	}
 	if queryHash != "" && str(snapshot["query_hash"]) != queryHash {
 		return nil, catalogErr(409, "搜索条件已改变，请发起新的搜索。")
 	}
+	a.rememberLocalSearchSnapshot(token, snapshot)
 	return snapshot, nil
+}
+
+func cloneSearchSnapshot(snapshot Row) Row {
+	copy := Row{}
+	for key, value := range snapshot {
+		copy[key] = value
+	}
+	return copy
+}
+
+func (a *App) rememberLocalSearchSnapshot(token string, snapshot Row) {
+	if token == "" || snapshot == nil {
+		return
+	}
+	expiresAt, err := time.ParseInLocation("2006-01-02 15:04:05", str(snapshot["expires_at"]), location)
+	if err != nil || !expiresAt.After(time.Now()) {
+		return
+	}
+	a.searchSnapshotMu.Lock()
+	defer a.searchSnapshotMu.Unlock()
+	if a.searchSnapshots == nil {
+		a.searchSnapshots = map[string]searchSnapshotEntry{}
+	}
+	now := time.Now()
+	for key, entry := range a.searchSnapshots {
+		if !entry.expires.After(now) {
+			delete(a.searchSnapshots, key)
+		}
+	}
+	if _, exists := a.searchSnapshots[token]; !exists && len(a.searchSnapshots) >= searchLocalSnapshotLimit {
+		for key := range a.searchSnapshots {
+			delete(a.searchSnapshots, key)
+			break
+		}
+	}
+	a.searchSnapshots[token] = searchSnapshotEntry{snapshot: cloneSearchSnapshot(snapshot), expires: expiresAt}
+}
+
+func (a *App) readLocalSearchSnapshot(token, queryHash string) (Row, bool) {
+	a.searchSnapshotMu.Lock()
+	defer a.searchSnapshotMu.Unlock()
+	entry, ok := a.searchSnapshots[token]
+	if !ok {
+		return nil, false
+	}
+	if !entry.expires.After(time.Now()) {
+		delete(a.searchSnapshots, token)
+		return nil, false
+	}
+	snapshot := cloneSearchSnapshot(entry.snapshot)
+	if queryHash != "" && str(snapshot["query_hash"]) != queryHash {
+		return nil, false
+	}
+	return snapshot, true
 }
 
 func searchCandidateStatement(keyword, where string, args []any, useIndex bool) (string, []any, bool) {
@@ -277,6 +349,20 @@ func broadSearchDriverTerm(group []string) string {
 		return group[0]
 	}
 	return ""
+}
+
+// intersectSearchPostingIDs returns the IDs present in both bounded posting
+// windows. The caller applies resource-level visibility/type filters in SQL
+// after this cheap in-memory reduction.
+func intersectSearchPostingIDs(left, right map[int64]int) []int64 {
+	ids := make([]int64, 0, min(len(left), len(right)))
+	for id := range left {
+		if _, ok := right[id]; ok {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
+	return ids
 }
 
 // broadSearchStatements keeps location + concept searches on the posting
@@ -451,12 +537,18 @@ func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keywor
 	if len(category) == 0 {
 		return searchCandidateSet{}, true, nil
 	}
-	ids := make([]int64, 0, len(category))
-	for id := range category {
-		ids = append(ids, id)
+	// Intersect the two bounded posting windows in memory before touching
+	// ts_resources. The previous implementation sent every category ID
+	// (often 5,000 rows for a broad concept such as "服务器") through a
+	// primary-key IN probe, even when only a small fraction also matched the
+	// location. On a busy MySQL instance that probe could consume the entire
+	// cold-search deadline. Both posting maps are already capped and bounded,
+	// so this intersection is cheap and keeps the subsequent SQL filter small.
+	ids := intersectSearchPostingIDs(category, location)
+	if len(ids) == 0 {
+		return searchCandidateSet{}, true, nil
 	}
 	allowed := map[int64]struct{}{}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
 	partial := false
 	for start := 0; start < len(ids); start += searchResourceFilterBatch {
 		end := min(start+searchResourceFilterBatch, len(ids))
@@ -776,7 +868,21 @@ func (a *App) newSearchSnapshot(input Row, where string, args []any, size int64)
 	// The snapshot table intentionally stays schema-compatible with existing
 	// installs; a capped total is represented by the bounded window itself.
 	snapshot := Row{"query_hash": queryHash, "candidate_ids": encode(ids), "total": pool.Total, "window_total": len(ids), "page_size": size, "created_at": now(), "expires_at": future(2 * time.Hour)}
-	_, err = a.DB.Exec("INSERT INTO ts_search_snapshots(token_hash,query_hash,candidate_ids,total,window_total,page_size,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)", hash(token), snapshot["query_hash"], snapshot["candidate_ids"], pool.Total, len(ids), size, snapshot["created_at"], snapshot["expires_at"])
+	persistCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	_, err = a.DB.ExecContext(persistCtx, "INSERT INTO ts_search_snapshots(token_hash,query_hash,candidate_ids,total,window_total,page_size,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)", hash(token), snapshot["query_hash"], snapshot["candidate_ids"], pool.Total, len(ids), size, snapshot["created_at"], snapshot["expires_at"])
+	if err == nil {
+		a.rememberLocalSearchSnapshot(token, snapshot)
+		return snapshot, token, nil
+	}
+	// A search result has already been computed. Keep it usable when a busy
+	// MySQL instance cannot commit the short-lived token row; pagination can
+	// read the bounded in-process copy and the next search will retry durable
+	// persistence after the database recovers.
+	if isSearchTimeoutError(err) {
+		a.rememberLocalSearchSnapshot(token, snapshot)
+		return snapshot, token, nil
+	}
 	return snapshot, token, err
 }
 
@@ -796,6 +902,50 @@ func searchPageIDs(snapshot Row, page, size int64) ([]int64, error) {
 	return ids[start:end], nil
 }
 
+// querySearchSnapshotRows keeps the detail lookup bounded independently from
+// candidate generation. A busy MySQL instance can spend several seconds
+// serving a large IN-list even after the candidate window is ready; using a
+// context here lets the caller degrade to an empty page instead of turning a
+// valid search into a 503.
+func querySearchSnapshotRows(ctx context.Context, db ContextQueryer, statement string, args ...any) ([]Row, error) {
+	rs, err := db.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	columns, err := rs.Columns()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]Row, 0)
+	for rs.Next() {
+		values := make([]any, len(columns))
+		pointers := make([]any, len(columns))
+		for i := range values {
+			pointers[i] = &values[i]
+		}
+		if err = rs.Scan(pointers...); err != nil {
+			return nil, err
+		}
+		row := Row{}
+		for i, column := range columns {
+			value := values[i]
+			if bytes, ok := value.([]byte); ok {
+				value = string(bytes)
+			}
+			if timestamp, ok := value.(time.Time); ok {
+				value = timestamp.In(location).Format("2006-01-02 15:04:05")
+			}
+			row[column] = value
+		}
+		result = append(result, row)
+	}
+	if err = rs.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (a *App) searchSnapshotPage(snapshot Row, page, size int64) ([]Row, error) {
 	ids, err := searchPageIDs(snapshot, page, size)
 	if err != nil || len(ids) == 0 {
@@ -806,8 +956,16 @@ func (a *App) searchSnapshotPage(snapshot Row, page, size int64) ([]Row, error) 
 		marks = append(marks, "?")
 		args = append(args, id)
 	}
-	rows, err := query(a.DB, "SELECT r.*,c.name AS category_name FROM ts_resources r LEFT JOIN ts_categories c ON c.id=r.category_id WHERE r.status='published' AND r.id IN ("+strings.Join(marks, ",")+")", args...)
+	// Keep the detail read shorter than the overall search request. The
+	// candidate snapshot is already stable and can be paged again after the
+	// database recovers, so a transient read timeout should not discard it.
+	detailCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	rows, err := querySearchSnapshotRows(detailCtx, a.DB, "SELECT /*+ MAX_EXECUTION_TIME(2200) */ r.*,c.name AS category_name FROM ts_resources r LEFT JOIN ts_categories c ON c.id=r.category_id WHERE r.status='published' AND r.id IN ("+strings.Join(marks, ",")+")", args...)
 	if err != nil {
+		if isSearchTimeoutError(err) || detailCtx.Err() != nil {
+			return []Row{}, nil
+		}
 		return nil, err
 	}
 	byID := map[int64]Row{}
