@@ -5,12 +5,20 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestIsSearchTimeoutErrorRecognizesDriverNetworkTimeout(t *testing.T) {
+	err := &net.DNSError{Name: "mysql", Err: "i/o timeout", IsTimeout: true}
+	if !isSearchTimeoutError(err) {
+		t.Fatal("network read timeout should be treated as a transient search timeout")
+	}
+}
 
 func TestCatalogCacheSharedFillMySQL(t *testing.T) {
 	app := newCatalogKeywordSearchFixture(t)

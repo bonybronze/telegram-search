@@ -407,12 +407,44 @@ func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keywor
 		if resourceSearchIndexMissing(err) {
 			return searchCandidateSet{}, false, nil
 		}
+		if isSearchTimeoutError(err) {
+			// A transport read deadline is transient and can happen while
+			// MySQL is serving a large posting list. Do not turn a cold
+			// composite search into a 503 when there is no stale cache yet;
+			// return an empty, capped window so the caller can complete
+			// normally and a subsequent request can refill the cache.
+			return searchCandidateSet{Candidates: []cachedSearchCandidate{}, TotalCapped: true}, true, nil
+		}
 		return searchCandidateSet{}, true, err
 	}
 	category, err := readPosting(categoryTerm)
 	if err != nil {
 		if resourceSearchIndexMissing(err) {
 			return searchCandidateSet{}, false, nil
+		}
+		if isSearchTimeoutError(err) {
+			// Keep the request useful if the broad concept posting timed out
+			// after the location posting was read. Location-only candidates
+			// are a bounded, safe degradation; the normal page query still
+			// filters unpublished resources and disallowed bot types.
+			partial := searchCandidateSet{
+				Candidates:  make([]cachedSearchCandidate, 0, len(location)),
+				TotalCapped: true,
+			}
+			for id, weight := range location {
+				partial.Candidates = append(partial.Candidates, cachedSearchCandidate{ID: id, Relevance: weight})
+			}
+			sort.Slice(partial.Candidates, func(i, j int) bool {
+				if partial.Candidates[i].Relevance != partial.Candidates[j].Relevance {
+					return partial.Candidates[i].Relevance > partial.Candidates[j].Relevance
+				}
+				return partial.Candidates[i].ID > partial.Candidates[j].ID
+			})
+			if len(partial.Candidates) > searchWindowLimit {
+				partial.Candidates = partial.Candidates[:searchWindowLimit]
+			}
+			partial.Total = int64(len(partial.Candidates))
+			return partial, true, nil
 		}
 		return searchCandidateSet{}, true, err
 	}

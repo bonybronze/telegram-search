@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +64,15 @@ func isSearchTimeoutError(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	// go-sql-driver/mysql surfaces packet read deadlines as a net.OpError
+	// (for example, "read tcp ...: i/o timeout"), not as context.DeadlineExceeded
+	// or MySQL error 3024. Treat transport-level timeouts as transient search
+	// timeouts so bounded searches can return a partial/cached result instead
+	// of turning the request into a 503.
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
 	var dbErr *mysql.MySQLError
