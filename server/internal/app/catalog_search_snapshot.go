@@ -356,6 +356,114 @@ func broadSearchStatements(keyword, where string, args []any) []broadSearchState
 	}
 }
 
+func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keyword, where string, args []any) (searchCandidateSet, bool, error) {
+	groups := catalogQuerySearchGroups(keyword)
+	broadenGroup := catalogQueryBroadeningGroup(keyword)
+	if broadenGroup < 0 || len(groups) < 2 {
+		return searchCandidateSet{}, false, nil
+	}
+	locationGroup := -1
+	for i := range groups {
+		if i != broadenGroup {
+			locationGroup = i
+			break
+		}
+	}
+	if locationGroup < 0 {
+		return searchCandidateSet{}, false, nil
+	}
+	locationTerm := broadSearchDriverTerm(groups[locationGroup])
+	categoryTerm := broadSearchDriverTerm(groups[broadenGroup])
+	if locationTerm == "" || categoryTerm == "" {
+		return searchCandidateSet{}, false, nil
+	}
+	readPosting := func(term string) (map[int64]int, error) {
+		rows, err := tx.QueryContext(ctx, `SELECT resource_id,weight
+			FROM ts_resource_search_terms
+			WHERE term=CAST(? AS BINARY)
+			ORDER BY resource_id DESC
+			LIMIT `+str(searchWindowLimit), term)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		result := map[int64]int{}
+		for rows.Next() {
+			var id int64
+			var weight int
+			if err = rows.Scan(&id, &weight); err != nil {
+				return nil, err
+			}
+			result[id] = weight
+		}
+		return result, rows.Err()
+	}
+	location, err := readPosting(locationTerm)
+	if err != nil {
+		if resourceSearchIndexMissing(err) {
+			return searchCandidateSet{}, false, nil
+		}
+		return searchCandidateSet{}, true, err
+	}
+	category, err := readPosting(categoryTerm)
+	if err != nil {
+		if resourceSearchIndexMissing(err) {
+			return searchCandidateSet{}, false, nil
+		}
+		return searchCandidateSet{}, true, err
+	}
+	if len(category) == 0 {
+		return searchCandidateSet{}, true, nil
+	}
+	ids := make([]int64, 0, len(category))
+	for id := range category {
+		ids = append(ids, id)
+	}
+	marks := make([]string, len(ids))
+	filterArgs := make([]any, 0, len(ids)+len(args))
+	for i, id := range ids {
+		marks[i] = "?"
+		filterArgs = append(filterArgs, id)
+	}
+	filterArgs = append(filterArgs, args...)
+	rows, err := tx.QueryContext(ctx, "SELECT r.id FROM ts_resources r WHERE r.id IN ("+strings.Join(marks, ",")+") AND "+where, filterArgs...)
+	if err != nil {
+		return searchCandidateSet{}, true, err
+	}
+	defer rows.Close()
+	allowed := map[int64]struct{}{}
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			return searchCandidateSet{}, true, err
+		}
+		allowed[id] = struct{}{}
+	}
+	if err = rows.Err(); err != nil {
+		return searchCandidateSet{}, true, err
+	}
+	result := searchCandidateSet{Candidates: make([]cachedSearchCandidate, 0, len(allowed))}
+	for id := range allowed {
+		relevance := category[id]
+		if weight, ok := location[id]; ok {
+			relevance += weight + 10000
+		}
+		result.Candidates = append(result.Candidates, cachedSearchCandidate{ID: id, Relevance: relevance})
+	}
+	sort.Slice(result.Candidates, func(i, j int) bool {
+		if result.Candidates[i].Relevance != result.Candidates[j].Relevance {
+			return result.Candidates[i].Relevance > result.Candidates[j].Relevance
+		}
+		return result.Candidates[i].ID > result.Candidates[j].ID
+	})
+	if len(result.Candidates) > searchWindowLimit {
+		result.Candidates = result.Candidates[:searchWindowLimit]
+	}
+	result.Total = int64(len(result.Candidates))
+	result.TotalCapped = len(category) >= searchWindowLimit
+	return result, true, nil
+}
+
 func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword, where string, args []any) (any, error) {
 	// Limit cold-query cost as well as result size. Counts and IDs share a
 	// consistent read view, and the cache generation is never read from a replica.
@@ -368,6 +476,15 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 	defer tx.Rollback()
 	result := searchCandidateSet{Candidates: []cachedSearchCandidate{}}
 	if keyword != "" {
+		if bounded, handled, boundedErr := a.loadBoundedBroadCandidates(ctx, tx, keyword, where, args); handled {
+			if boundedErr != nil {
+				return nil, boundedErr
+			}
+			if err = tx.Commit(); err != nil {
+				return nil, err
+			}
+			return bounded, nil
+		}
 		if statements := broadSearchStatements(keyword, where, args); len(statements) > 0 {
 			byID := map[int64]cachedSearchCandidate{}
 			for _, candidateStatement := range statements {
