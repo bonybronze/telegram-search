@@ -16,6 +16,11 @@ const (
 	searchWindowLimit      = 5000
 	searchCountProbeLimit  = searchWindowLimit + 1
 	searchCountProbeBudget = 2 * time.Second
+	searchPhraseScoreSQL   = `CASE WHEN r.title=? THEN 3000
+		WHEN r.title LIKE ? ESCAPE '!' THEN 2000
+		WHEN r.tags LIKE ? ESCAPE '!' THEN 1000
+		WHEN r.description LIKE ? ESCAPE '!' THEN 100 ELSE 0 END`
+	searchPhraseMatchSQL = `(r.title LIKE ? ESCAPE '!' OR r.tags LIKE ? ESCAPE '!' OR r.description LIKE ? ESCAPE '!')`
 )
 
 type cachedSearchCandidate struct {
@@ -126,11 +131,8 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 		return "SELECT r.id,0 AS relevance FROM ts_resources r WHERE " + where, args, false
 	}
 	like := catalogLike(keyword)
-	const phraseScore = `CASE WHEN r.title=? THEN 3000
-		WHEN r.title LIKE ? ESCAPE '!' THEN 2000
-		WHEN r.tags LIKE ? ESCAPE '!' THEN 1000
-		WHEN r.description LIKE ? ESCAPE '!' THEN 100 ELSE 0 END`
-	const phraseMatch = `(r.title LIKE ? ESCAPE '!' OR r.tags LIKE ? ESCAPE '!' OR r.description LIKE ? ESCAPE '!')`
+	const phraseScore = searchPhraseScoreSQL
+	const phraseMatch = searchPhraseMatchSQL
 	phraseArgs := []any{keyword, like, like, like}
 	matchArgs := []any{like, like, like}
 	groups := catalogQuerySearchGroups(keyword)
@@ -256,6 +258,79 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 	return "SELECT r.id, " + phraseScore + " AS relevance FROM ts_resources r WHERE " + where + " AND " + phraseMatch, literalArgs, false
 }
 
+type broadSearchStatement struct {
+	sql  string
+	args []any
+}
+
+func broadSearchDriverTerm(group []string) string {
+	for _, term := range group {
+		if strings.HasPrefix(term, "~") {
+			return term
+		}
+	}
+	if len(group) > 0 {
+		return group[0]
+	}
+	return ""
+}
+
+// broadSearchStatements keeps location + concept searches on the posting
+// index. The general UNION statement is intentionally retained for ordinary
+// queries and compatibility, but a query such as "香港服务器" can otherwise
+// make MySQL rank a large fallback set before returning its first row.
+func broadSearchStatements(keyword, where string, args []any) []broadSearchStatement {
+	groups := catalogQuerySearchGroups(keyword)
+	broadenGroup := catalogQueryBroadeningGroup(keyword)
+	if broadenGroup < 0 || len(groups) < 2 {
+		return nil
+	}
+	locationGroup := -1
+	for i := range groups {
+		if i != broadenGroup {
+			locationGroup = i
+			break
+		}
+	}
+	if locationGroup < 0 {
+		return nil
+	}
+	locationTerm := broadSearchDriverTerm(groups[locationGroup])
+	categoryTerm := broadSearchDriverTerm(groups[broadenGroup])
+	if locationTerm == "" || categoryTerm == "" {
+		return nil
+	}
+	like := catalogLike(keyword)
+	phraseArgs := []any{keyword, like, like, like}
+	fullArgs := append([]any{}, phraseArgs...)
+	fullArgs = append(fullArgs, locationTerm, categoryTerm)
+	fullArgs = append(fullArgs, args...)
+	full := `SELECT r.id, (` + searchPhraseScoreSQL + `)+h0.weight+h1.weight+10000 AS relevance
+		FROM ts_resource_search_terms h0 STRAIGHT_JOIN ts_resources r
+			ON r.id=h0.resource_id AND h0.term=CAST(? AS BINARY)
+		JOIN ts_resource_search_terms h1
+			ON h1.resource_id=r.id AND h1.term=CAST(? AS BINARY)
+		WHERE ` + where + `
+		ORDER BY relevance DESC,r.id DESC LIMIT ` + str(searchWindowLimit)
+
+	fallbackArgs := append([]any{}, phraseArgs...)
+	fallbackMarks := make([]string, 0, len(groups[broadenGroup]))
+	for _, term := range groups[broadenGroup] {
+		fallbackMarks = append(fallbackMarks, "CAST(? AS BINARY)")
+		fallbackArgs = append(fallbackArgs, term)
+	}
+	fallbackArgs = append(fallbackArgs, args...)
+	fallback := `SELECT r.id, (` + searchPhraseScoreSQL + `)+h0.weight AS relevance
+		FROM ts_resource_search_terms h0 STRAIGHT_JOIN ts_resources r
+			ON r.id=h0.resource_id
+		WHERE h0.term IN (` + strings.Join(fallbackMarks, ",") + `) AND ` + where + `
+		ORDER BY relevance DESC,r.id DESC LIMIT ` + str(searchWindowLimit)
+	return []broadSearchStatement{
+		{sql: full, args: fullArgs},
+		{sql: fallback, args: fallbackArgs},
+	}
+}
+
 func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword, where string, args []any) (any, error) {
 	// Limit cold-query cost as well as result size. Counts and IDs share a
 	// consistent read view, and the cache generation is never read from a replica.
@@ -267,6 +342,55 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 	}
 	defer tx.Rollback()
 	result := searchCandidateSet{Candidates: []cachedSearchCandidate{}}
+	if keyword != "" {
+		if statements := broadSearchStatements(keyword, where, args); len(statements) > 0 {
+			byID := map[int64]cachedSearchCandidate{}
+			for _, candidateStatement := range statements {
+				rows, queryErr := tx.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(3000) */ matches.id,matches.relevance FROM (`+candidateStatement.sql+`) AS matches`,
+					candidateStatement.args...)
+				if queryErr != nil {
+					if resourceSearchIndexMissing(queryErr) {
+						break
+					}
+					return nil, queryErr
+				}
+				for rows.Next() {
+					var candidate cachedSearchCandidate
+					if err = rows.Scan(&candidate.ID, &candidate.Relevance); err != nil {
+						break
+					}
+					if previous, ok := byID[candidate.ID]; !ok || candidate.Relevance > previous.Relevance {
+						byID[candidate.ID] = candidate
+					}
+				}
+				if err == nil {
+					err = rows.Err()
+				}
+				_ = rows.Close()
+				if err != nil {
+					return nil, err
+				}
+			}
+			for _, candidate := range byID {
+				result.Candidates = append(result.Candidates, candidate)
+			}
+			sort.Slice(result.Candidates, func(i, j int) bool {
+				if result.Candidates[i].Relevance != result.Candidates[j].Relevance {
+					return result.Candidates[i].Relevance > result.Candidates[j].Relevance
+				}
+				return result.Candidates[i].ID > result.Candidates[j].ID
+			})
+			if len(result.Candidates) > searchWindowLimit {
+				result.Candidates = result.Candidates[:searchWindowLimit]
+			}
+			result.Total = int64(len(result.Candidates))
+			result.TotalCapped = len(result.Candidates) >= searchWindowLimit
+			if err = tx.Commit(); err != nil {
+				return nil, err
+			}
+			return result, nil
+		}
+	}
 	if keyword == "" {
 		if err = tx.QueryRowContext(ctx, "SELECT /*+ MAX_EXECUTION_TIME(5000) */ COUNT(*) FROM ts_resources r WHERE "+where, args...).Scan(&result.Total); err != nil {
 			return nil, err
