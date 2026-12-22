@@ -16,6 +16,10 @@ func ensureBotUpdateQueueSchema(ctx context.Context, conn *sql.Conn) error {
 		columns string
 	}{
 		{"idx_bot_update_pending_order", "bot_id,state,not_before,update_id,id"},
+		// Queue SLO probes need the oldest enqueue time, including delayed
+		// retries. This makes the lookup a single covering-index row, not a
+		// count or aggregate over the pending backlog.
+		{"idx_bot_update_pending_age", "bot_id,state,created_at,id"},
 		{"idx_bot_update_lease_order", "bot_id,state,lease_until,update_id,id"},
 		{"idx_bot_update_chat_order", "bot_id,chat_id,state,update_id,id"},
 		// The priority lane orders by queue id descending. Keep that access

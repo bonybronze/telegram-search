@@ -83,4 +83,6 @@ curl -fsS https://idcso.iid.hk/healthz
 
 上线前确认已执行 `034_bot_update_queue_scale`，旧安装请先执行 `migrate`。队列依赖 `026` 和 `034` 的索引。每个机器人统一发现可领取的会话，8 个消费者分群处理。同群始终检查正在运行的租约和最早待处理消息；遇到锁争用、延迟重试时只让该群等待。不要用清空队列、批量改为 `done` 或删除 Webhook 的办法处理积压。
 
-`all` 模式下可用 `/healthz` 监控队列。每 15 秒采样，连续 3 次探测失败、探测超过 60 秒未刷新，或存在可领取消息却持续 2 分钟没有处理结果落库时返回 HTTP 503。单纯积压但仍在处理时保持 200，检查项目日志中的 `Bot queue monitor`：`oldest_due_s` 是最久已到期等待秒数，`pending_cap10000` 和 `expired_cap10000` 各最多统计 10000 条，`last_15s_ok`、`failed`、`claim_errors`、`finish_errors` 为上一采样周期计数。`Bot group start` 的 `sent=true` 表示 Telegram 已接受群面板发送请求。HTTP 200 或队列 `done` 本身不代表回复成功。
+`all` 模式下 `/healthz` 只检查进程、数据库和队列监控线程是否存活；队列拥堵不会让 aaPanel 将进程判死并反复重启。队列 SLO 状态单独写入 `Bot queue monitor` 日志，每 15 秒采样。`congestion=healthy|congested|critical|unknown` 是拥堵状态，`oldest_pending_age_s` 根据最早待处理记录的 `created_at` 计算，即使仍持续处理也会在 30 秒后标记拥堵、120 秒后标记严重；`pending_due_sample_capped`、`expired_lease_sample_capped` 是有明确上限的样本数量，不是队列总量；`oldest_due_s` 是到期时间年龄而不是入队年龄；`last_15s_ok`、`failed`、`claim_errors`、`finish_errors` 为上一采样周期计数。`botQueueCongestionStatus()` 为后续独立队列 readiness/管理接口提供状态快照；当前以日志观察拥堵，不能将该状态复用为 aaPanel liveness 检查。`Bot group start` 的 `sent=true` 表示 Telegram 已接受群面板发送请求。HTTP 200 或队列 `done` 本身不代表回复成功。
+
+队列年龄使用 `idx_bot_update_pending_age(bot_id,state,created_at,id)` 做覆盖索引单行定位，探测不对百万级队列表执行无界 `COUNT` 或 `GROUP BY`。`035_bot_update_priority_lane` 会让后台数据库升级页显示待升级状态；升级会幂等补齐队列索引，旧安装请在重启服务前运行 `migrate` 或点击后台「数据库升级」。首次创建仍需按表规模预留 MySQL 在线 DDL 时间和磁盘空间。

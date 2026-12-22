@@ -17,22 +17,28 @@ func TestBotQueueHealthStallAndRecovery(t *testing.T) {
 		t.Fatal("inactive queue broke web-only health check")
 	}
 	busy := errors.New("worker failed")
-	for elapsed := time.Duration(0); elapsed <= botQueueStallLimit; elapsed += botQueueProbeInterval {
+	for elapsed := time.Duration(0); elapsed <= botQueueCriticalAge; elapsed += botQueueProbeInterval {
 		at := start.Add(elapsed)
 		a.recordBotQueueClaimError()
 		a.recordBotQueueResult(nil, busy)
-		counts := q.observe(at, true, nil)
-		if counts.claimErrors != 1 || counts.finishErrors != 1 || q.healthy(at) != (elapsed < botQueueStallLimit) {
+		counts := q.observe(at, botQueueSample{hasOldestPending: true, oldestPendingAgeSeconds: 180}, nil)
+		if counts.claimErrors != 1 || counts.finishErrors != 1 || !q.healthy(at) {
 			t.Fatalf("uncommitted work at %s: %+v, healthy=%t", elapsed, counts, q.healthy(at))
 		}
+		if got := str(q.congestionStatus()["state"]); got != "critical" {
+			t.Fatalf("ongoing queue congestion state=%q, want critical", got)
+		}
 	}
-	for elapsed := time.Duration(0); elapsed <= 2*botQueueStallLimit; elapsed += botQueueProbeInterval {
-		at := start.Add(botQueueStallLimit + elapsed)
+	for elapsed := time.Duration(0); elapsed <= 2*botQueueCriticalAge; elapsed += botQueueProbeInterval {
+		at := start.Add(botQueueCriticalAge + elapsed)
 		a.recordBotQueueResult(nil, nil)
 		a.recordBotQueueResult(busy, nil)
-		counts := q.observe(at, true, nil)
+		counts := q.observe(at, botQueueSample{}, nil)
 		if !q.healthy(at) || counts.ok != 1 || counts.failed != 1 {
 			t.Fatalf("ongoing progress marked unhealthy at %s: %+v", elapsed, counts)
+		}
+		if got := str(q.congestionStatus()["state"]); got != "healthy" {
+			t.Fatalf("recovered queue state=%q, want healthy", got)
 		}
 	}
 }
@@ -40,24 +46,27 @@ func TestBotQueueHealthStallAndRecovery(t *testing.T) {
 func TestBotQueueHealthDetectsMissingAndFailedProbes(t *testing.T) {
 	q := &botQueueHealth{}
 	at := time.Now()
-	q.observe(at, false, nil)
+	q.observe(at, botQueueSample{}, nil)
 	if q.healthy(at.Add(4 * botQueueProbeInterval)) {
-		t.Fatal("stale monitor remained healthy")
+		t.Fatal("stale monitor remained live")
 	}
 	for i := 1; i <= 3; i++ {
 		at = at.Add(botQueueProbeInterval)
-		q.observe(at, false, context.DeadlineExceeded)
-		if q.healthy(at) != (i < 3) {
-			t.Fatalf("unexpected state after %d failed probes", i)
+		q.observe(at, botQueueSample{}, context.DeadlineExceeded)
+		if !q.healthy(at) {
+			t.Fatalf("probe failures incorrectly changed liveness after %d checks", i)
+		}
+		if str(q.congestionStatus()["state"]) != "unknown" {
+			t.Fatalf("probe failure %d was not represented as unknown queue status", i)
 		}
 	}
-	q.observe(at, false, nil)
+	q.observe(at, botQueueSample{}, nil)
 	if !q.healthy(at) {
 		t.Fatal("successful monitor check did not recover")
 	}
-	q.observe(time.Time{}, false, nil)
+	q.observe(time.Time{}, botQueueSample{}, nil)
 	if !q.healthy(at.Add(time.Hour)) {
-		t.Fatal("worker shutdown left a stale alarm")
+		t.Fatal("stopped monitor left an unhealthy liveness state")
 	}
 }
 
@@ -75,29 +84,41 @@ func TestBotQueueHealthProbeMySQL(t *testing.T) {
 	running["lease_until"] = after
 	insertBotUpdateQueueRows(t, a, []Row{delayed, tail, running,
 		queueFixtureRow(botID+1, 4, 10, "pending"), queueFixtureRow(botID, 5, 30, "done")})
+	old := at.Add(-3 * time.Minute).In(location).Format("2006-01-02 15:04:05")
+	if _, err := a.DB.Exec(`UPDATE ts_bot_update_queue SET created_at=? WHERE bot_id=? AND update_id=2`, old, botID); err != nil {
+		t.Fatal(err)
+	}
 	s, err := a.probeBotQueue(t.Context(), botID)
-	if err != nil || s.ready || s.pending != 1 || s.expired != 0 || s.oldestSeconds < 120 {
+	if err != nil || s.hasRunnableHead || s.pendingDueCapped != 1 || s.expiredLeaseCapped != 0 ||
+		s.oldestDueSeconds < 120 || s.oldestPendingAgeSeconds < 180 {
 		t.Fatalf("blocked tail: %+v err=%v", s, err)
+	}
+	a.botQueueHealth.observe(at, s, nil)
+	status := a.botQueueCongestionStatus()
+	if str(status["state"]) != "critical" || integer(status["oldest_pending_age_seconds"]) < 180 ||
+		integer(status["pending_due_sample_capped"]) != 1 || integer(status["sample_limit"]) != botQueueSampleLimit {
+		t.Fatalf("unexpected independent congestion status: %#v", status)
+	}
+	if !a.botQueueHealth.healthy(at) {
+		t.Fatal("queue congestion must not affect liveness")
 	}
 	if _, err := a.DB.Exec(`UPDATE ts_bot_update_queue SET lease_until=? WHERE bot_id=? AND update_id=3`, before, botID); err != nil {
 		t.Fatal(err)
 	}
 	s, err = a.probeBotQueue(t.Context(), botID)
-	if err != nil || !s.ready || s.pending != 1 || s.expired != 1 {
+	if err != nil || !s.hasRunnableHead || s.pendingDueCapped != 1 || s.expiredLeaseCapped != 1 {
 		t.Fatalf("expired lease: %+v err=%v", s, err)
 	}
 	a.Mux = http.NewServeMux()
 	a.Register()
-	a.botQueueHealth.observe(at.Add(-botQueueStallLimit), true, nil)
+	a.botQueueHealth.observe(at, botQueueSample{hasOldestPending: true, oldestPendingAgeSeconds: 180}, nil)
 	for _, tc := range []struct {
-		ready bool
-		want  int
-	}{{true, 503}, {false, 200}} {
-		a.botQueueHealth.observe(at, tc.ready, nil)
+		want int
+	}{{200}} {
 		res := httptest.NewRecorder()
 		a.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 		if res.Code != tc.want {
-			t.Fatalf("health returned %d, want %d", res.Code, tc.want)
+			t.Fatalf("/healthz returned %d during queue congestion, want liveness %d", res.Code, tc.want)
 		}
 	}
 }

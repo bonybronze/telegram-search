@@ -257,6 +257,30 @@ func waitContext(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 }
+
+// A rolling restart can bind HTTP before the previous worker finishes its
+// shutdown. Keep the same lock file and never start consumers without it.
+func acquireBotWorkerLock(ctx context.Context, f *os.File, timeout time.Duration) error {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for first := true; waitCtx.Err() == nil; first = false {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return err
+		}
+		if first {
+			log.Printf("Telegram worker 仍持有运行锁，最多等待 %s 以完成交接。", timeout)
+		}
+		if !waitContext(waitCtx, 250*time.Millisecond) {
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("等待 Telegram worker 释放运行锁超时：%w", waitCtx.Err())
+}
+
 func (a *App) RunBot(ctx context.Context) error {
 	if e := os.MkdirAll(filepath.Join(a.Root, "runtime"), 0700); e != nil {
 		return e
@@ -266,8 +290,8 @@ func (a *App) RunBot(ctx context.Context) error {
 		return e
 	}
 	defer f.Close()
-	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
-		return errors.New("已有 Telegram worker 运行。")
+	if e = acquireBotWorkerLock(ctx, f, 30*time.Second); e != nil {
+		return e
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	queueDone := make(chan struct{})

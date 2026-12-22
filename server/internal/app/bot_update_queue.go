@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,9 +19,16 @@ const (
 	botUpdateWorkerCount    = 8
 	botUpdateClaimTimeout   = 2 * time.Second
 	botUpdatePollInterval   = 150 * time.Millisecond
-	botUpdateLease          = 2 * time.Minute
-	botUpdateMaxAttempts    = int64(5)
-	botUpdateSettleDelay    = 250 * time.Millisecond
+	botPriorityScanInterval = time.Second
+	// Emergency interaction lane: only bot-addressed group /start updates in
+	// the latest bounded update-ID window, and only during a large backlog.
+	botUpdatePriorityBacklog = 1000
+	botUpdatePriorityScan    = 4096
+	botUpdatePriorityLimit   = 64
+	botUpdatePriorityBurst   = 2
+	botUpdateLease           = 2 * time.Minute
+	botUpdateMaxAttempts     = int64(5)
+	botUpdateSettleDelay     = 250 * time.Millisecond
 )
 
 func botUpdateChatID(update Row) int64 {
@@ -115,6 +124,242 @@ func (a *App) botUpdateCandidates(ctx context.Context, botID int64, latest bool)
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+type botPriorityStart struct {
+	chatID, updateID int64
+}
+
+func (a *App) botPriorityStartCandidates(ctx context.Context, botID int64) ([]botPriorityStart, error) {
+	if botID <= 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
+	defer cancel()
+	// Count at most threshold+1 indexed pending rows, never the full backlog.
+	var pending int64
+	err := a.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
+		SELECT id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending)
+		WHERE bot_id=? AND state='pending' LIMIT ?
+	) AS backlog`, botID, botUpdatePriorityBacklog+1).Scan(&pending)
+	if err != nil || pending <= botUpdatePriorityBacklog {
+		return nil, err
+	}
+	var latestUpdate int64
+	err = a.DB.QueryRowContext(ctx, `SELECT update_id FROM ts_bot_update_queue FORCE INDEX (uq_bot_update)
+		WHERE bot_id=? ORDER BY update_id DESC LIMIT 1`, botID).Scan(&latestUpdate)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Filter the JSON fields in MySQL before LIMIT. Fetching the newest 64 rows
+	// first would let ordinary traffic hide an older /start in the same bounded
+	// range. The update-ID range caps the indexed scan even when the backlog is
+	// months old; queue age is intentionally not a condition here.
+	rows, err := a.DB.QueryContext(ctx, `SELECT q.chat_id,q.update_id,q.bot_payload,q.update_payload
+		FROM ts_bot_update_queue AS q FORCE INDEX (uq_bot_update)
+		JOIN (
+			SELECT chat_id,MAX(update_id) AS update_id
+			FROM ts_bot_update_queue FORCE INDEX (uq_bot_update)
+			WHERE bot_id=? AND update_id>? AND update_id<=? AND state='pending'
+			  AND not_before<=?
+			  AND JSON_UNQUOTE(JSON_EXTRACT(update_payload,'$.message.chat.type')) IN ('group','supergroup')
+			  AND CAST(JSON_UNQUOTE(JSON_EXTRACT(update_payload,'$.message.chat.id')) AS SIGNED)<0
+			  AND CAST(JSON_UNQUOTE(JSON_EXTRACT(update_payload,'$.message.from.id')) AS UNSIGNED)>0
+			  AND (JSON_EXTRACT(update_payload,'$.message.from.is_bot') IS NULL
+			       OR JSON_EXTRACT(update_payload,'$.message.from.is_bot')=false)
+			  AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(update_payload,'$.message.text'))) =
+			      LOWER(CONCAT('/start@',JSON_UNQUOTE(JSON_EXTRACT(bot_payload,'$.username'))))
+			  AND JSON_EXTRACT(update_payload,'$.message.reply_to_message') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.message.sender_chat') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.message.via_bot') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.message.forward_origin') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.message.forward_date') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.message.new_chat_members') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.message.left_chat_member') IS NULL
+			  AND (JSON_EXTRACT(update_payload,'$.message.is_automatic_forward') IS NULL
+			       OR JSON_EXTRACT(update_payload,'$.message.is_automatic_forward')=false)
+			  AND JSON_EXTRACT(update_payload,'$.callback_query') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.edited_message') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.channel_post') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.edited_channel_post') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.my_chat_member') IS NULL
+			  AND JSON_EXTRACT(update_payload,'$.chat_member') IS NULL
+			GROUP BY chat_id
+			ORDER BY MAX(update_id) DESC
+			LIMIT ?
+		) AS candidate ON candidate.chat_id=q.chat_id AND candidate.update_id=q.update_id
+		WHERE q.bot_id=? AND q.state='pending'`,
+		botID, latestUpdate-botUpdatePriorityScan, latestUpdate,
+		time.Now().UnixMilli(), botUpdatePriorityLimit, botID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	priorities := make([]botPriorityStart, 0, botUpdatePriorityLimit)
+	for rows.Next() {
+		var chatID, updateID int64
+		var botPayload, updatePayload string
+		if err := rows.Scan(&chatID, &updateID, &botPayload, &updatePayload); err != nil {
+			return nil, err
+		}
+		if !botUpdateIsGroupStart(decode(updatePayload), decode(botPayload)) {
+			continue
+		}
+		priorities = append(priorities, botPriorityStart{chatID: chatID, updateID: updateID})
+	}
+	return priorities, rows.Err()
+}
+
+func botUpdateIsGroupStart(update, bot Row) bool {
+	for _, key := range []string{
+		"edited_message", "callback_query", "my_chat_member", "chat_member",
+		"channel_post", "edited_channel_post",
+	} {
+		if len(object(update[key])) > 0 {
+			return false
+		}
+	}
+	message := object(update["message"])
+	chat := object(message["chat"])
+	from := object(message["from"])
+	if message == nil || integer(chat["id"]) >= 0 ||
+		!slices.Contains([]string{"group", "supergroup"}, str(chat["type"])) ||
+		integer(from["id"]) <= 0 || boolean(from["is_bot"]) || len(object(message["sender_chat"])) > 0 ||
+		message["reply_to_message"] != nil || message["via_bot"] != nil ||
+		message["forward_origin"] != nil || message["forward_date"] != nil ||
+		boolean(message["is_automatic_forward"]) || len(rowsOf(message["new_chat_members"])) > 0 ||
+		len(object(message["left_chat_member"])) > 0 {
+		return false
+	}
+	text := strings.TrimSpace(str(message["text"]))
+	head, _, _ := strings.Cut(text, " ")
+	if !strings.HasPrefix(head, "/") || !strings.Contains(head, "@") {
+		return false
+	}
+	suffix := strings.SplitN(strings.TrimPrefix(head, "/"), "@", 2)
+	if len(suffix) != 2 || !strings.EqualFold(suffix[0], "start") ||
+		suffix[1] == "" || !strings.EqualFold(suffix[1], str(bot["username"])) {
+		return false
+	}
+	return true
+}
+
+// claimBotPriorityStart admits only a validated start into an otherwise
+// serialized group conversation. It refuses to bypass another live lease or
+// any pending interaction that carries user state; older plain-text search
+// messages stay queued and resume in their original order after /start.
+func (a *App) claimBotPriorityStart(ctx context.Context, botID, chatID, updateID int64) (Row, error) {
+	if botID <= 0 || chatID >= 0 || updateID <= 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
+	defer cancel()
+	tx, err := a.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// Serialize with the normal claimant using the same conversation anchor.
+	var anchor int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat)
+		WHERE bot_id=? AND chat_id=? AND state='pending' ORDER BY id LIMIT 1 FOR UPDATE NOWAIT`,
+		botID, chatID).Scan(&anchor)
+	if err != nil {
+		return nil, botQueueLockError(err)
+	}
+	var runningID int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat_order)
+		WHERE bot_id=? AND chat_id=? AND state='running' ORDER BY update_id LIMIT 1 FOR UPDATE NOWAIT`,
+		botID, chatID).Scan(&runningID)
+	if err == nil {
+		return nil, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, botQueueLockError(err)
+	}
+
+	var storedID, storedUpdateID, attempts, notBefore int64
+	var version, botPayload, updatePayload string
+	err = tx.QueryRowContext(ctx, `SELECT id,update_id,credential_version,bot_payload,update_payload,attempts,not_before
+		FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat_order)
+		WHERE bot_id=? AND chat_id=? AND update_id=? AND state='pending' AND not_before<=?
+		FOR UPDATE NOWAIT`, botID, chatID, updateID, time.Now().UnixMilli()).
+		Scan(&storedID, &storedUpdateID, &version, &botPayload, &updatePayload, &attempts, &notBefore)
+	if err != nil {
+		return nil, botQueueLockError(err)
+	}
+	bot, update := decode(botPayload), decode(updatePayload)
+	if !botUpdateIsGroupStart(update, bot) {
+		return nil, nil
+	}
+
+	// Never jump ahead of a command, callback, reply/forward, service event, or
+	// non-text update. This is an indexed existence probe scoped to this chat.
+	var protected int
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat_order)
+		WHERE bot_id=? AND chat_id=? AND state='pending' AND update_id<?
+		  AND (
+			JSON_EXTRACT(update_payload,'$.message') IS NULL
+			OR JSON_UNQUOTE(JSON_EXTRACT(update_payload,'$.message.text')) IS NULL
+			OR LEFT(JSON_UNQUOTE(JSON_EXTRACT(update_payload,'$.message.text')),1)='/'
+			OR JSON_EXTRACT(update_payload,'$.message.from.is_bot')=true
+			OR JSON_EXTRACT(update_payload,'$.message.reply_to_message') IS NOT NULL
+			OR JSON_EXTRACT(update_payload,'$.message.sender_chat') IS NOT NULL
+			OR JSON_EXTRACT(update_payload,'$.message.via_bot') IS NOT NULL
+			OR JSON_EXTRACT(update_payload,'$.message.forward_origin') IS NOT NULL
+			OR JSON_EXTRACT(update_payload,'$.message.forward_date') IS NOT NULL
+			OR JSON_EXTRACT(update_payload,'$.message.new_chat_members') IS NOT NULL
+			OR JSON_EXTRACT(update_payload,'$.message.left_chat_member') IS NOT NULL
+			OR JSON_EXTRACT(update_payload,'$.message.is_automatic_forward')=true
+		  )
+		LIMIT 1
+	)`, botID, chatID, storedUpdateID).Scan(&protected)
+	if err != nil || protected != 0 {
+		return nil, err
+	}
+
+	// A group verification in progress is a stateful conversation even when
+	// its most recent update is plain text, so keep FIFO until it is resolved.
+	var challenge int
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM ts_bot_verifications
+		WHERE bot_id=? AND chat_id=? AND state='pending' AND expires_at>?
+		LIMIT 1
+	)`, botID, chatID, now()).Scan(&challenge)
+	if err != nil || challenge != 0 {
+		return nil, err
+	}
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM ts_bot_join_challenges
+		WHERE bot_id=? AND chat_id=? AND state IN('issuing','restricting','pending','welcoming','releasing','failing')
+		  AND expires_at>?
+		LIMIT 1
+	)`, botID, chatID, now()).Scan(&challenge)
+	if err != nil || challenge != 0 {
+		return nil, err
+	}
+
+	token := randomHex(16)
+	until := time.Now().Add(botUpdateLease).UnixMilli()
+	if _, err = tx.ExecContext(ctx, `UPDATE ts_bot_update_queue
+		SET state='running',attempts=attempts+1,lease_until=?,lease_token=?,updated_at=?
+		WHERE id=? AND state='pending'`, until, token, now(), storedID); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return Row{
+		"id": storedID, "bot_id": botID, "chat_id": chatID, "update_id": storedUpdateID,
+		"credential_version": version, "bot_payload": botPayload, "update_payload": updatePayload,
+		"state": "running", "attempts": attempts + 1,
+		"lease_until": until, "lease_token": token,
+	}, nil
 }
 
 func (a *App) claimBotUpdate(ctx context.Context, botID int64, prioritizeLatest ...bool) (Row, error) {
@@ -320,20 +565,35 @@ func (a *App) processBotUpdateJob(ctx context.Context, job Row) error {
 }
 
 type botChatResult struct {
-	chatID int64
-	more   bool
+	chatID     int64
+	more       bool
+	claimed    bool
+	forceFIFO  bool
+	hasPending bool
+}
+
+type botChatWork struct {
+	chatID           int64
+	priorityUpdateID int64
+	forceFIFO        bool
+}
+
+type botDiscoveryBatch struct {
+	chats      []int64
+	priorities []botPriorityStart
 }
 
 // Keep discovery off the workers' completion path: even a slow range read
 // must not pause a chat that has already been admitted to the ready queue.
-func (a *App) discoverBotChats(ctx context.Context, botID int64, batches chan<- []int64) {
+func (a *App) discoverBotChats(ctx context.Context, botID int64, batches chan<- botDiscoveryBatch) {
 	var lastLog time.Time
+	var lastPriorityScan time.Time
 	latest := true
 	for ctx.Err() == nil {
 		scanCtx, cancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
 		chats, err := a.botUpdateCandidates(scanCtx, botID, latest)
-		cancel()
 		if err != nil {
+			cancel()
 			if ctx.Err() != nil {
 				return
 			}
@@ -347,8 +607,23 @@ func (a *App) discoverBotChats(ctx context.Context, botID int64, batches chan<- 
 			}
 			continue
 		}
+		var priorities []botPriorityStart
+		if time.Since(lastPriorityScan) >= botPriorityScanInterval {
+			priorityCtx, priorityCancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
+			priorities, err = a.botPriorityStartCandidates(priorityCtx, botID)
+			priorityCancel()
+			lastPriorityScan = time.Now()
+		}
+		cancel()
+		if err != nil {
+			a.recordBotQueueClaimError()
+			if time.Since(lastLog) >= time.Minute {
+				log.Printf("Bot queue priority discovery failed (%T)", err)
+				lastLog = time.Now()
+			}
+		}
 		select {
-		case batches <- chats:
+		case batches <- botDiscoveryBatch{chats: chats, priorities: priorities}:
 		case <-ctx.Done():
 			return
 		}
@@ -363,9 +638,9 @@ func (a *App) discoverBotChats(ctx context.Context, botID int64, batches chan<- 
 // a worker takes a durable lease only when free, and MySQL remains authoritative
 // after a restart, a failed attempt or a lost hint.
 func (a *App) dispatchBotUpdates(ctx context.Context, botID int64) {
-	work := make(chan int64)
+	work := make(chan botChatWork)
 	done := make(chan botChatResult, botUpdateWorkerCount)
-	batches := make(chan []int64)
+	batches := make(chan botDiscoveryBatch)
 	var workers sync.WaitGroup
 	workers.Add(1)
 	go func() {
@@ -376,10 +651,13 @@ func (a *App) dispatchBotUpdates(ctx context.Context, botID int64) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for chatID := range work {
-				more := a.runBotChatTurn(ctx, botID, chatID)
+			for item := range work {
+				more, claimed, hasPending := a.runBotChatTurn(ctx, botID, item.chatID, item.priorityUpdateID, item.forceFIFO)
 				select {
-				case done <- botChatResult{chatID, more}:
+				case done <- botChatResult{
+					chatID: item.chatID, more: more, claimed: claimed,
+					forceFIFO: item.forceFIFO, hasPending: hasPending,
+				}:
 				case <-ctx.Done():
 					return
 				}
@@ -388,51 +666,155 @@ func (a *App) dispatchBotUpdates(ctx context.Context, botID int64) {
 	}
 	defer workers.Wait()
 	defer close(work)
-	active := make(map[int64]bool)
-	var ready []int64
+	scheduled := make(map[int64]bool)
+	inFlight := make(map[int64]bool)
+	var ready, priorityReady []botChatWork
+	priorityBurst := 0
+	priorityStreak := make(map[int64]int)
+	forcedNormal := make(map[int64]bool)
 	for ctx.Err() == nil {
 		receive := batches
-		if len(ready) >= botUpdateClaimChatBatch {
+		if len(ready)+len(priorityReady) >= botUpdateClaimChatBatch {
 			receive = nil
 		}
-		var send chan int64
-		var next int64
-		if len(ready) > 0 {
+		var send chan botChatWork
+		var next botChatWork
+		forcedIndex := -1
+		for i, item := range ready {
+			if forcedNormal[item.chatID] {
+				forcedIndex = i
+				break
+			}
+		}
+		forcedPriorityIndex := -1
+		for i, item := range priorityReady {
+			if forcedNormal[item.chatID] {
+				forcedPriorityIndex = i
+				break
+			}
+		}
+		sendPriority := forcedIndex < 0 && forcedPriorityIndex < 0 && len(priorityReady) > 0 &&
+			(priorityBurst < botUpdatePriorityBurst || len(ready) == 0)
+		sendForcedFromPriority := false
+		if forcedIndex >= 0 {
+			send, next = work, ready[forcedIndex]
+			next.forceFIFO = true
+		} else if forcedPriorityIndex >= 0 {
+			send, next = work, priorityReady[forcedPriorityIndex]
+			next.priorityUpdateID = 0
+			next.forceFIFO = true
+			sendForcedFromPriority = true
+		} else if sendPriority {
+			send, next = work, priorityReady[0]
+		} else if len(ready) > 0 {
 			send, next = work, ready[0]
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case chats := <-receive:
-			for _, chatID := range chats {
-				if !active[chatID] {
-					active[chatID] = true
-					ready = append(ready, chatID)
+		case batch := <-receive:
+			for _, chatID := range batch.chats {
+				if !scheduled[chatID] {
+					scheduled[chatID] = true
+					ready = append(ready, botChatWork{chatID: chatID, forceFIFO: forcedNormal[chatID]})
+				}
+			}
+			for _, candidate := range batch.priorities {
+				if !scheduled[candidate.chatID] {
+					// A previously forced FIFO head may be delayed or held by
+					// another worker. Wait for ordinary due-head discovery instead
+					// of retrying the bypass lane on every priority scan.
+					if forcedNormal[candidate.chatID] {
+						continue
+					}
+					scheduled[candidate.chatID] = true
+					priorityReady = append(priorityReady, botChatWork{
+						chatID: candidate.chatID, priorityUpdateID: candidate.updateID,
+					})
+					continue
+				}
+				if inFlight[candidate.chatID] || forcedNormal[candidate.chatID] {
+					continue
+				}
+				for i := range ready {
+					if ready[i].chatID == candidate.chatID {
+						ready = append(ready[:i], ready[i+1:]...)
+						priorityReady = append(priorityReady, botChatWork{
+							chatID: candidate.chatID, priorityUpdateID: candidate.updateID,
+						})
+						break
+					}
 				}
 			}
 		case send <- next:
-			ready = ready[1:]
-		case result := <-done:
-			if result.more && len(ready) < botUpdateWorkerCount {
-				// A hot chat can drain continuously without another global scan.
-				ready = append(ready, result.chatID)
+			if sendPriority {
+				priorityReady = priorityReady[1:]
+				priorityBurst++
+				priorityStreak[next.chatID]++
+				if priorityStreak[next.chatID] >= botUpdatePriorityBurst {
+					forcedNormal[next.chatID] = true
+				}
+			} else if sendForcedFromPriority {
+				priorityReady = append(priorityReady[:forcedPriorityIndex],
+					priorityReady[forcedPriorityIndex+1:]...)
+				priorityBurst = 0
+			} else if forcedIndex >= 0 {
+				ready = append(ready[:forcedIndex], ready[forcedIndex+1:]...)
+				priorityBurst = 0
 			} else {
-				delete(active, result.chatID)
+				ready = ready[1:]
+				priorityBurst = 0
+			}
+			inFlight[next.chatID] = true
+		case result := <-done:
+			delete(inFlight, result.chatID)
+			if result.forceFIFO && result.claimed || result.forceFIFO && !result.hasPending {
+				delete(forcedNormal, result.chatID)
+				delete(priorityStreak, result.chatID)
+			}
+			if result.more && len(ready)+len(priorityReady) < botUpdateWorkerCount {
+				// A hot chat can drain continuously without another global scan.
+				workItem := botChatWork{chatID: result.chatID, forceFIFO: forcedNormal[result.chatID]}
+				if forcedNormal[result.chatID] {
+					ready = append([]botChatWork{workItem}, ready...)
+				} else {
+					ready = append(ready, workItem)
+				}
+			} else {
+				delete(scheduled, result.chatID)
 			}
 		}
 	}
 }
 
-func (a *App) runBotChatTurn(ctx context.Context, botID, chatID int64) bool {
-	job, err := a.claimBotChat(ctx, botID, chatID)
+func (a *App) runBotChatTurn(ctx context.Context, botID, chatID, priorityUpdateID int64, forceFIFO bool) (more, claimed, hasPending bool) {
+	var job Row
+	var err error
+	if priorityUpdateID > 0 {
+		job, err = a.claimBotPriorityStart(ctx, botID, chatID, priorityUpdateID)
+	} else {
+		job, err = a.claimBotChat(ctx, botID, chatID)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			a.recordBotQueueClaimError()
 		}
-		return false
+		if forceFIFO {
+			hasPending, err = a.botChatHasPending(ctx, botID, chatID)
+			if err != nil {
+				hasPending = true
+			}
+		}
+		return false, false, hasPending
 	}
 	if job == nil {
-		return false
+		if forceFIFO {
+			hasPending, err = a.botChatHasPending(ctx, botID, chatID)
+			if err != nil {
+				hasPending = true
+			}
+		}
+		return false, false, hasPending
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
 	renewDone := make(chan error, 1)
@@ -450,7 +832,18 @@ func (a *App) runBotChatTurn(ctx context.Context, botID, chatID int64) bool {
 	}
 	finishErr := a.finishBotUpdate(ctx, job, err)
 	a.recordBotQueueResult(err, finishErr)
-	return finishErr == nil && err == nil
+	return finishErr == nil && err == nil, true, false
+}
+
+func (a *App) botChatHasPending(ctx context.Context, botID, chatID int64) (bool, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, botUpdateClaimTimeout)
+	defer cancel()
+	var pending bool
+	err := a.DB.QueryRowContext(probeCtx, `SELECT EXISTS(
+		SELECT 1 FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_chat)
+		WHERE bot_id=? AND chat_id=? AND state='pending' LIMIT 1
+	)`, botID, chatID).Scan(&pending)
+	return pending, err
 }
 
 func (a *App) processBotUpdateJobSafely(ctx context.Context, job Row) (err error) {

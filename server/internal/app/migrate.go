@@ -34,16 +34,17 @@ const botSubmissionBatchesMigration = "031_bot_submission_batches"
 const affiliateMigration = "032_affiliate"
 const personalResourcesMigration = "033_personal_resources"
 const botUpdateQueueScaleMigration = "034_bot_update_queue_scale"
+const botUpdatePriorityLaneMigration = "035_bot_update_priority_lane"
 
 var (
 	versionedMigrationFiles = []string{"005_bot_security.sql", "006_commerce.sql", "007_go_identity.sql", "008_group_management.sql", "009_resource_recommendations.sql", "010_bot_commerce.sql", "011_commerce_proofs.sql", "012_bot_chat_cleanup.sql", "013_installation.sql"}
-	migrationFiles          = append(append([]string{"001_initial.sql", "002_admin_rbac.sql"}, versionedMigrationFiles...), resourceSearchMigration+".sql", channelIngestionMigration+".sql", resourceMetadataTagsMigration+".sql", chatMetadataRefreshMigration+".sql", botTransientCleanupMigration+".sql", botUpdateQueueMigration+".sql", groupAutomationMigration+".sql", catalogScaleMigration+".sql", botSubmissionBatchesMigration+".sql", affiliateMigration+".sql", botUpdateQueueScaleMigration+".sql")
+	migrationFiles          = append(append([]string{"001_initial.sql", "002_admin_rbac.sql"}, versionedMigrationFiles...), resourceSearchMigration+".sql", channelIngestionMigration+".sql", resourceMetadataTagsMigration+".sql", chatMetadataRefreshMigration+".sql", botTransientCleanupMigration+".sql", botUpdateQueueMigration+".sql", groupAutomationMigration+".sql", catalogScaleMigration+".sql", botSubmissionBatchesMigration+".sql", affiliateMigration+".sql", botUpdateQueueScaleMigration+".sql", botUpdatePriorityLaneMigration+".sql")
 	migrationVersions       = func() []string {
 		versions := []string{"003_bot_search", "004_catalog_identity"}
 		for _, file := range versionedMigrationFiles {
 			versions = append(versions, strings.TrimSuffix(file, ".sql"))
 		}
-		return append(versions, groupWelcomeMigration, groupSearchRightsMigration, resourceSearchMigration, submissionMembersMigration, channelIngestionMigration, resourceMetadataTagsMigration, channelAdminRightsMigration, chatMetadataRefreshMigration, botTransientCleanupMigration, groupControlPanelMigration, groupSearchToggleMigration, groupSpamGuardMigration, botUpdateQueueMigration, groupSpamDefaultsMigration, groupSpamBanMigration, groupAutomationMigration, catalogScaleMigration, botSubmissionBatchesMigration, affiliateMigration, personalResourcesMigration, botUpdateQueueScaleMigration)
+		return append(versions, groupWelcomeMigration, groupSearchRightsMigration, resourceSearchMigration, submissionMembersMigration, channelIngestionMigration, resourceMetadataTagsMigration, channelAdminRightsMigration, chatMetadataRefreshMigration, botTransientCleanupMigration, groupControlPanelMigration, groupSearchToggleMigration, groupSpamGuardMigration, botUpdateQueueMigration, groupSpamDefaultsMigration, groupSpamBanMigration, groupAutomationMigration, catalogScaleMigration, botSubmissionBatchesMigration, affiliateMigration, personalResourcesMigration, botUpdateQueueScaleMigration, botUpdatePriorityLaneMigration)
 	}()
 	errMigrationBusy = errors.New("另一个数据库迁移正在运行。")
 	errLegacyCatalog = errors.New("旧版收录表尚未完成链接去重迁移，请先运行原版 app:upgrade-catalog，再迁移 Go。")

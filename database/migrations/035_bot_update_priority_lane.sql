@@ -1,0 +1,1 @@
+-- Queue priority and congestion indexes are created idempotently by ensureBotUpdateQueueSchema.
