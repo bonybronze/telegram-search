@@ -284,3 +284,19 @@ func TestCatalogBroadeningUsesSeparatePostingFallback(t *testing.T) {
 		t.Fatalf("branch binding order changed:\n got %#v\nwant %#v", args, wantArgs)
 	}
 }
+
+func TestCatalogBroadSearchFallbackBoundsBroadPosting(t *testing.T) {
+	statements := broadSearchStatements("香港服务器", "r.status='published'", nil)
+	if len(statements) != 2 {
+		t.Fatalf("expected full and fallback branches, got %d", len(statements))
+	}
+	fallback := statements[1].sql
+	if !strings.Contains(fallback, "SELECT resource_id,weight") ||
+		!strings.Contains(fallback, "ORDER BY resource_id DESC") ||
+		!strings.Contains(fallback, "LIMIT "+str(searchWindowLimit)) {
+		t.Fatalf("broad fallback must cap the posting scan: %s", fallback)
+	}
+	if strings.Contains(fallback, "FROM ts_resource_search_terms h0 STRAIGHT_JOIN") {
+		t.Fatal("broad fallback must not scan the complete posting list before LIMIT")
+	}
+}

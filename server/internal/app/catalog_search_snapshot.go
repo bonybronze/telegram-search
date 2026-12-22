@@ -322,9 +322,15 @@ func broadSearchStatements(keyword, where string, args []any) []broadSearchState
 	fallbackArgs = append(fallbackArgs, categoryTerm)
 	fallbackArgs = append(fallbackArgs, args...)
 	fallback := `SELECT r.id, (` + searchPhraseScoreSQL + `)+h0.weight AS relevance
-		FROM ts_resource_search_terms h0 STRAIGHT_JOIN ts_resources r
+		FROM (
+			SELECT resource_id,weight
+			FROM ts_resource_search_terms
+			WHERE term IN (` + strings.Join(fallbackMarks, ",") + `)
+			ORDER BY resource_id DESC
+			LIMIT ` + str(searchWindowLimit) + `
+		) h0 STRAIGHT_JOIN ts_resources r
 			ON r.id=h0.resource_id
-		WHERE h0.term IN (` + strings.Join(fallbackMarks, ",") + `) AND ` + where + `
+		WHERE ` + where + `
 		ORDER BY relevance DESC,r.id DESC LIMIT ` + str(searchWindowLimit)
 	return []broadSearchStatement{
 		{sql: full, args: fullArgs},
