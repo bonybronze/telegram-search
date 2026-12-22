@@ -18,6 +18,10 @@ const (
 	catalogCacheEntries = 512
 	catalogCacheBytes   = 32 << 20
 	catalogCacheTTL     = 60 * time.Second
+	// Keep serving a successful result for a short grace period when a
+	// transient database timeout occurs. The generation is part of the key,
+	// so committed catalog changes still invalidate this fallback immediately.
+	catalogCacheStaleGrace = 5 * time.Minute
 )
 
 type catalogCacheEntry struct {
@@ -43,6 +47,7 @@ type catalogCacheState struct {
 	loadMillis atomic.Uint64
 	failures   atomic.Uint64
 	busy       atomic.Uint64
+	staleHits  atomic.Uint64
 	// Bound expensive, distinct cold queries as well as coalescing hot keys.
 	fills chan struct{}
 }
@@ -51,6 +56,17 @@ func catalogCacheTableMissing(err error) bool {
 	var dbErr *mysql.MySQLError
 	return errors.As(err, &dbErr) && dbErr.Number == 1146 &&
 		(strings.Contains(dbErr.Message, "ts_catalog_versions") || strings.Contains(dbErr.Message, "ts_catalog_cache"))
+}
+
+func isSearchTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var dbErr *mysql.MySQLError
+	return errors.As(err, &dbErr) && dbErr.Number == 3024
 }
 
 // A generation change commits atomically with the resource/index/category
@@ -110,6 +126,17 @@ func (s *catalogCacheState) remember(key string, payload []byte, expires time.Ti
 	s.bytes += len(payload)
 }
 
+func (s *catalogCacheState) stale(key string, at time.Time) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok || !entry.expires.Add(catalogCacheStaleGrace).After(at) {
+		return nil, false
+	}
+	s.staleHits.Add(1)
+	return entry.payload, true
+}
+
 type catalogCacheLoader func(context.Context, *sql.Conn) (any, error)
 
 // catalogCachedJSON combines a bounded in-process cache, a shared MySQL cache
@@ -164,17 +191,24 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 	state.mu.Unlock()
 
 	payload, expires, err := a.fillCatalogCache(ctx, state, cacheKey, version, load)
+	servedStale := false
 	if err != nil {
 		state.failures.Add(1)
-		var dbErr *mysql.MySQLError
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-			(errors.As(err, &dbErr) && dbErr.Number == 3024) {
-			err = catalogErr(503, "搜索计算超时，请稍后重试或使用更具体的关键词。")
+		if isSearchTimeoutError(err) {
+			// A previous successful load for this exact generation is safe to
+			// serve briefly: writes bump the generation before they commit, so
+			// this never crosses a catalog mutation boundary.
+			if stale, ok := state.stale(memoryKey, time.Now()); ok {
+				payload, expires, err = stale, time.Now().Add(time.Second), nil
+				servedStale = true
+			} else {
+				err = catalogErr(503, "搜索计算超时，请稍后重试或使用更具体的关键词。")
+			}
 		}
 	}
 	state.mu.Lock()
 	flight.payload, flight.err = payload, err
-	if err == nil {
+	if err == nil && !servedStale {
 		state.remember(memoryKey, payload, expires)
 	}
 	delete(state.flights, memoryKey)
@@ -284,7 +318,7 @@ func (a *App) catalogCacheMetrics() Row {
 		"memory_hits": state.memoryHits.Load(), "shared_hits": state.sharedHits.Load(),
 		"coalesced": state.coalesced.Load(), "loads": state.loads.Load(),
 		"load_ms_total": state.loadMillis.Load(), "failures": state.failures.Load(),
-		"busy": state.busy.Load(), "entries": entries, "bytes": bytes, "inflight_keys": filling,
+		"stale_hits": state.staleHits.Load(), "busy": state.busy.Load(), "entries": entries, "bytes": bytes, "inflight_keys": filling,
 		"max_entries": catalogCacheEntries, "max_bytes": catalogCacheBytes,
 		"db_max_open": stats.MaxOpenConnections, "db_in_use": stats.InUse,
 		"db_wait_count": stats.WaitCount, "db_wait_ms": stats.WaitDuration.Milliseconds(),

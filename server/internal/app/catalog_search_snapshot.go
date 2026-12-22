@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	searchWindowLimit      = 5000
-	searchCountProbeLimit  = searchWindowLimit + 1
-	searchCountProbeBudget = 2 * time.Second
-	searchPhraseScoreSQL   = `CASE WHEN r.title=? THEN 3000
+	searchWindowLimit         = 5000
+	searchCountProbeLimit     = searchWindowLimit + 1
+	searchCountProbeBudget    = 2 * time.Second
+	searchResourceFilterBatch = 500
+	searchPhraseScoreSQL      = `CASE WHEN r.title=? THEN 3000
 		WHEN r.title LIKE ? ESCAPE '!' THEN 2000
 		WHEN r.tags LIKE ? ESCAPE '!' THEN 1000
 		WHEN r.description LIKE ? ESCAPE '!' THEN 100 ELSE 0 END`
@@ -419,33 +420,51 @@ func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keywor
 	for id := range category {
 		ids = append(ids, id)
 	}
-	marks := make([]string, len(ids))
-	filterArgs := make([]any, 0, len(ids)+len(args))
-	for i, id := range ids {
-		marks[i] = "?"
-		filterArgs = append(filterArgs, id)
-	}
-	filterArgs = append(filterArgs, args...)
-	// This branch filters at most one posting window (5,000 IDs). Letting
-	// MySQL choose an index from the additional status/type predicates can
-	// turn that small candidate set into a scan of the full resource catalog
-	// on production-sized tables. Probe those IDs through the primary key,
-	// and keep the database-side execution budget below the request deadline.
-	rows, err := tx.QueryContext(ctx, "SELECT /*+ MAX_EXECUTION_TIME(3000) */ r.id FROM ts_resources r FORCE INDEX (PRIMARY) WHERE r.id IN ("+strings.Join(marks, ",")+") AND "+where, filterArgs...)
-	if err != nil {
-		return searchCandidateSet{}, true, err
-	}
-	defer rows.Close()
 	allowed := map[int64]struct{}{}
-	for rows.Next() {
-		var id int64
-		if err = rows.Scan(&id); err != nil {
-			return searchCandidateSet{}, true, err
+	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
+	partial := false
+	for start := 0; start < len(ids); start += searchResourceFilterBatch {
+		end := min(start+searchResourceFilterBatch, len(ids))
+		batch := ids[start:end]
+		marks := make([]string, len(batch))
+		filterArgs := make([]any, 0, len(batch)+len(args))
+		for i, id := range batch {
+			marks[i] = "?"
+			filterArgs = append(filterArgs, id)
 		}
-		allowed[id] = struct{}{}
-	}
-	if err = rows.Err(); err != nil {
-		return searchCandidateSet{}, true, err
+		filterArgs = append(filterArgs, args...)
+		// This branch filters at most one posting window (5,000 IDs).
+		// Probe through the primary key in small batches; this is more
+		// predictable than one 5,000-value IN-list on a large catalog.
+		batchCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		rows, queryErr := tx.QueryContext(batchCtx, "SELECT /*+ MAX_EXECUTION_TIME(700) */ r.id FROM ts_resources r FORCE INDEX (PRIMARY) WHERE r.id IN ("+strings.Join(marks, ",")+") AND "+where, filterArgs...)
+		if queryErr != nil {
+			cancel()
+			if isSearchTimeoutError(queryErr) && len(allowed) > 0 {
+				partial = true
+				break
+			}
+			return searchCandidateSet{}, true, queryErr
+		}
+		for rows.Next() {
+			var id int64
+			if err = rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				cancel()
+				return searchCandidateSet{}, true, err
+			}
+			allowed[id] = struct{}{}
+		}
+		queryErr = rows.Err()
+		_ = rows.Close()
+		cancel()
+		if queryErr != nil {
+			if isSearchTimeoutError(queryErr) && len(allowed) > 0 {
+				partial = true
+				break
+			}
+			return searchCandidateSet{}, true, queryErr
+		}
 	}
 	result := searchCandidateSet{Candidates: make([]cachedSearchCandidate, 0, len(allowed))}
 	for id := range allowed {
@@ -465,7 +484,7 @@ func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keywor
 		result.Candidates = result.Candidates[:searchWindowLimit]
 	}
 	result.Total = int64(len(result.Candidates))
-	result.TotalCapped = len(category) >= searchWindowLimit
+	result.TotalCapped = partial || len(category) >= searchWindowLimit
 	return result, true, nil
 }
 

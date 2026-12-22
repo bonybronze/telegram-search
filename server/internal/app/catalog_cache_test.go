@@ -64,6 +64,34 @@ func TestCatalogCacheSharedFillMySQL(t *testing.T) {
 	}
 }
 
+func TestCatalogCacheTimeoutUsesRecentGeneration(t *testing.T) {
+	app := newCatalogKeywordSearchFixture(t)
+	const key = "stale-timeout-fallback"
+	state := app.catalogCacheState()
+	version, err := app.catalogVersion(context.Background())
+	if err != nil || version == 0 {
+		t.Fatalf("catalog version = %d, err=%v", version, err)
+	}
+	memoryKey := hash("catalog-v1:"+key) + ":" + str(version)
+	payload := []byte(`{"candidates":[{"id":42}],"total":1}`)
+	state.mu.Lock()
+	state.remember(memoryKey, payload, time.Now().Add(-time.Second))
+	state.mu.Unlock()
+
+	got, err := app.catalogCachedJSON(key, func(ctx context.Context, conn *sql.Conn) (any, error) {
+		return nil, context.DeadlineExceeded
+	})
+	if err != nil {
+		t.Fatalf("timeout fallback error = %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("timeout fallback payload = %s, want %s", got, payload)
+	}
+	if hits := app.catalogCacheMetrics()["stale_hits"]; integer(hits) != 1 {
+		t.Fatalf("stale hit count = %v, want 1", hits)
+	}
+}
+
 func TestCatalogCacheRollbackAndCommitMySQL(t *testing.T) {
 	app := newCatalogKeywordSearchFixture(t)
 	peer := &App{DB: app.DB, Root: app.Root}
