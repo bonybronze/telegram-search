@@ -186,10 +186,17 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 		// branches. A LEFT JOIN starting at ts_resources can turn a selective
 		// posting-list lookup into a scan of the whole catalog.
 		fallbackGroup := groups[broadenGroup]
-		fallbackMarks := make([]string, 0, len(fallbackGroup))
+		fallbackBranches := make([]string, 0, len(fallbackGroup))
 		fallbackArgs := append([]any{}, phraseArgs...)
 		for _, term := range fallbackGroup {
-			fallbackMarks = append(fallbackMarks, "CAST(? AS BINARY)")
+			// Do not GROUP BY the entire posting list for a broad concept
+			// ("服务器", "AI", etc.). The primary key is (term,resource_id),
+			// so each branch can read a bounded newest slice directly from the
+			// posting index. The outer merge then only deduplicates at most
+			// searchWindowLimit rows per synonym.
+			fallbackBranches = append(fallbackBranches,
+				"(SELECT resource_id,weight FROM ts_resource_search_terms "+
+					"WHERE term=CAST(? AS BINARY) ORDER BY resource_id DESC LIMIT "+str(searchWindowLimit)+")")
 			fallbackArgs = append(fallbackArgs, term)
 		}
 
@@ -217,8 +224,7 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 		fallback := `SELECT r.id, (` + phraseScore + `)+f.weight AS relevance
 			FROM (
 				SELECT resource_id,MAX(weight) AS weight
-				FROM ts_resource_search_terms
-				WHERE term IN (` + strings.Join(fallbackMarks, ",") + `)
+				FROM (` + strings.Join(fallbackBranches, " UNION ") + `) bounded_postings
 				GROUP BY resource_id
 			) f STRAIGHT_JOIN ts_resources r ON r.id=f.resource_id
 			WHERE ` + fallbackWhere
