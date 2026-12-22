@@ -165,21 +165,23 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 			// hits, even when the latter title is an exact phrase match.
 			relevance += "+10000"
 		}
-		indexed := `SELECT r.id, ` + relevance + ` AS relevance
+		indexed := `(SELECT r.id, ` + relevance + ` AS relevance
 			FROM ts_resources r ` + strings.Join(joins, " ") + `
-			WHERE ` + where
+			WHERE ` + where + `
+			ORDER BY relevance DESC,r.id DESC LIMIT ` + str(searchWindowLimit) + `)`
 		if broadenGroup < 0 {
 			indexArgs = append(indexArgs, phraseArgs...)
 			indexArgs = append(indexArgs, args...)
 			indexArgs = append(indexArgs, matchArgs...)
 			return indexed + `
 			UNION ALL
-			SELECT r.id, ` + phraseScore + `
+			(SELECT r.id, ` + phraseScore + `
 			FROM ts_resource_search_state s JOIN ts_resources r ON r.id>s.last_resource_id
 			WHERE s.id=1 AND ` + where + ` AND ` + phraseMatch + `
 			  AND NOT EXISTS (
 				SELECT 1 FROM ts_resource_search_terms t WHERE t.term=X'' AND t.resource_id=r.id
-			  )`, indexArgs, true
+			  )
+			ORDER BY r.id DESC LIMIT ` + str(searchWindowLimit) + `)`, indexArgs, true
 		}
 
 		// Full intersections and broad category-only results must be separate
@@ -239,12 +241,13 @@ func searchCandidateStatement(keyword, where string, args []any, useIndex bool) 
 			UNION ALL
 			` + fallback + `
 			UNION ALL
-			SELECT r.id, ` + phraseScore + `
+			(SELECT r.id, ` + phraseScore + `
 			FROM ts_resource_search_state s JOIN ts_resources r ON r.id>s.last_resource_id
 			WHERE s.id=1 AND ` + where + ` AND ` + phraseMatch + `
 			  AND NOT EXISTS (
 				SELECT 1 FROM ts_resource_search_terms t WHERE t.term=X'' AND t.resource_id=r.id
-			  )`, indexArgs, true
+			  )
+			ORDER BY r.id DESC LIMIT ` + str(searchWindowLimit) + `)`, indexArgs, true
 	}
 	// The literal path covers inputs outside the bounded index and preserves
 	// search while an existing installation is waiting for the migration.
