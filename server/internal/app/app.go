@@ -41,6 +41,7 @@ type App struct {
 	botDeliveryMu         sync.Mutex
 	botPollingMu          sync.Mutex
 	botQueueHealth        botQueueHealth
+	botWebhookReceipts    botWebhookReceiptHealth
 	catalogCacheOnce      sync.Once
 	catalogCache          *catalogCacheState
 	affiliateConfigMu     sync.Mutex

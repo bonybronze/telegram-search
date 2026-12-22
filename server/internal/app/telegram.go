@@ -220,7 +220,6 @@ func (a *App) botState() Row {
 		state[k] = v
 	}
 	state["configured"] = str(c["token"]) != ""
-	state["running"] = str(state["state"]) == "running" && integer(state["heartbeat"]) > time.Now().Unix()-70
 	state["token"] = Row{"configured": state["configured"], "source": c["source"], "updated_at": c["updated_at"]}
 	delivery, deliveryErr := a.botDeliveryConfig()
 	if deliveryErr == nil && (str(delivery["mode"]) == "webhook" || str(delivery["mode"]) == "setting" || str(delivery["mode"]) == "deleting" || str(delivery["mode"]) == "error") &&
@@ -233,6 +232,11 @@ func (a *App) botState() Row {
 		default:
 			state["mode"] = "long_polling"
 		}
+	}
+	receive := a.botReceiveHealth(state, time.Now())
+	state["running"] = boolean(receive["process_running"])
+	for k, v := range receive {
+		state[k] = v
 	}
 	state["queue"] = a.botQueueStatus(botCredentialID(c))
 	state["page_size"] = a.botPageSize()
@@ -297,7 +301,29 @@ func (a *App) RunBot(ctx context.Context) error {
 	queueDone := make(chan struct{})
 	go func() {
 		defer close(queueDone)
-		a.RunBotUpdateQueue(ctx)
+		backoff := time.Second
+		for ctx.Err() == nil {
+			panicked := runRecovered("telegram update queue", func() {
+				a.RunBotUpdateQueue(ctx)
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			if panicked {
+				log.Printf("Telegram update queue will restart in %s", backoff)
+			} else {
+				log.Printf("Telegram update queue exited unexpectedly; restarting in %s", backoff)
+			}
+			if !supervisorBackoff(ctx, backoff) {
+				return
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+		}
 	}()
 	defer func() { <-queueDone }()
 	groupCtx, stopGroups := context.WithCancel(ctx)
@@ -346,19 +372,25 @@ func (a *App) RunBot(ctx context.Context) error {
 	var offset int64
 	var bot Row
 	var remoteWebhookURL string
+	var remoteWebhookLastErrorDate int64
 	var webhookCheckedAt time.Time
 	var checkedDeliverySignature string
+	var blockedHeartbeatAt time.Time
 	defer a.setWorkerState("bot", Row{"state": "stopped", "heartbeat": time.Now().Unix()})
 	for ctx.Err() == nil {
 		cred, e := a.botCredentials()
 		if e != nil {
-			a.setWorkerState("bot", Row{"state": "error", "last_error": e.Error()})
+			a.setWorkerState("bot", Row{"state": "running", "mode": "unknown", "last_error": e.Error(), "receive_status": "unhealthy", "receive_error": "无法读取机器人凭据。", "heartbeat": time.Now().Unix(), "pid": os.Getpid()})
 			if !waitContext(ctx, 5*time.Second) {
 				break
 			}
 			continue
 		}
 		if str(cred["version"]) == blocked {
+			if time.Since(blockedHeartbeatAt) >= 15*time.Second {
+				a.setWorkerState("bot", Row{"state": "waiting", "mode": "unknown", "receive_status": "receive_paused", "receive_error": "Bot Token 格式无效，请在后台重新保存配置。", "heartbeat": time.Now().Unix(), "pid": os.Getpid()})
+				blockedHeartbeatAt = time.Now()
+			}
 			if !waitContext(ctx, time.Second) {
 				break
 			}
@@ -367,8 +399,14 @@ func (a *App) RunBot(ctx context.Context) error {
 		if version != str(cred["version"]) {
 			token := str(cred["token"])
 			if !regexp.MustCompile(`^\d+:[A-Za-z0-9_-]+$`).MatchString(token) {
-				a.setWorkerState("bot", Row{"state": "waiting", "last_error": "请在后台保存 Bot Token。"})
+				a.setWorkerState("bot", Row{
+					"id": botCredentialID(cred), "credential_version": cred["version"],
+					"state": "waiting", "mode": "unknown", "last_error": "请在后台保存 Bot Token。",
+					"receive_status": "unhealthy", "receive_error": "Bot Token 格式无效，请在后台重新保存配置。",
+					"heartbeat": time.Now().Unix(), "pid": os.Getpid(),
+				})
 				blocked = str(cred["version"])
+				blockedHeartbeatAt = time.Now()
 				continue
 			}
 			bot, e = a.Telegram(ctx, "getMe", Row{})
@@ -377,13 +415,19 @@ func (a *App) RunBot(ctx context.Context) error {
 				hook, e = a.Telegram(ctx, "getWebhookInfo", Row{})
 			}
 			if e != nil {
-				a.setWorkerState("bot", Row{"state": "error", "last_error": "无法连接机器人，请检查 Token 与网络。"})
+				a.setWorkerState("bot", Row{
+					"id": botCredentialID(cred), "credential_version": cred["version"],
+					"state": "running", "mode": "unknown", "last_error": "无法连接机器人，请检查 Token 与网络。",
+					"receive_status": "unhealthy", "receive_error": "无法连接 Telegram 或读取 Webhook 状态。",
+					"heartbeat": time.Now().Unix(), "pid": os.Getpid(),
+				})
 				if !waitContext(ctx, 5*time.Second) {
 					break
 				}
 				continue
 			}
 			remoteWebhookURL = str(hook["url"])
+			remoteWebhookLastErrorDate = integer(hook["last_error_date"])
 			webhookCheckedAt = time.Now()
 			checkedDeliverySignature = ""
 			state := a.workerState("bot")
@@ -398,11 +442,18 @@ func (a *App) RunBot(ctx context.Context) error {
 			}
 			version = str(cred["version"])
 			commandsSynced, commandsRetryAt = false, time.Time{}
-			a.setWorkerState("bot", Row{"id": bot["id"], "username": bot["username"], "name": bot["first_name"], "credential_version": version, "checked_at": now(), "can_join_groups": bot["can_join_groups"], "can_read_all_group_messages": bot["can_read_all_group_messages"], "commands_state": "pending", "commands_error": nil, "commands_synced_at": nil, "commands_retry_at": nil})
+			a.setWorkerState("bot", Row{
+				"id": bot["id"], "username": bot["username"], "name": bot["first_name"], "credential_version": version,
+				"checked_at": now(), "can_join_groups": bot["can_join_groups"], "can_read_all_group_messages": bot["can_read_all_group_messages"],
+				"commands_state": "pending", "commands_error": nil, "commands_synced_at": nil, "commands_retry_at": nil,
+				"state": "running", "heartbeat": time.Now().Unix(), "pid": os.Getpid(),
+				"receive_status": "checking", "receive_error": nil, "last_poll_success_at": nil,
+				"webhook_verified": false, "webhook_last_error_date": remoteWebhookLastErrorDate,
+			})
 		}
 		delivery, deliveryErr := a.botDeliveryConfig()
 		if deliveryErr != nil {
-			a.setWorkerState("bot", Row{"state": "error", "last_error": "无法读取机器人接收模式，已暂停更新拉取。", "heartbeat": time.Now().Unix()})
+			a.setWorkerState("bot", Row{"state": "running", "mode": "unknown", "last_error": "无法读取机器人接收模式，已暂停更新拉取。", "receive_status": "unhealthy", "receive_error": "无法读取本地 Telegram 接收模式配置。", "heartbeat": time.Now().Unix(), "pid": os.Getpid()})
 			if !waitContext(ctx, time.Second) {
 				break
 			}
@@ -420,6 +471,7 @@ func (a *App) RunBot(ctx context.Context) error {
 				checkedDeliverySignature = deliverySignature
 			} else {
 				remoteWebhookURL = str(hook["url"])
+				remoteWebhookLastErrorDate = integer(hook["last_error_date"])
 				webhookCheckedAt = time.Now()
 				checkedDeliverySignature = deliverySignature
 			}
@@ -445,12 +497,21 @@ func (a *App) RunBot(ctx context.Context) error {
 		}
 		if !pollingAllowed {
 			lastError := ""
+			receiveStatus := "receive_paused"
+			receiveError := ""
+			webhookVerified := false
 			if hookCheckErr != nil {
 				lastError = "无法确认 Telegram 当前接收模式，已暂停更新拉取。"
+				receiveStatus = "unhealthy"
+				receiveError = lastError
 			} else if str(delivery["mode"]) != "webhook" ||
 				!botDeliveryMatchesBot(delivery, cred, bot) ||
 				remoteWebhookURL != str(delivery["url"]) {
 				lastError = botDeliveryPollingConflict(delivery, cred, bot, Row{"url": remoteWebhookURL})
+				receiveError = lastError
+			} else {
+				receiveStatus = "webhook_ready"
+				webhookVerified = true
 			}
 			mode := str(delivery["mode"])
 			if mode == "" {
@@ -461,7 +522,11 @@ func (a *App) RunBot(ctx context.Context) error {
 			} else if remoteWebhookURL != "" {
 				mode = "webhook"
 			}
-			a.setWorkerState("bot", Row{"state": "running", "mode": mode, "heartbeat": time.Now().Unix(), "offset": offset, "last_error": lastError, "pid": os.Getpid()})
+			a.setWorkerState("bot", Row{
+				"state": "running", "mode": mode, "heartbeat": time.Now().Unix(), "offset": offset,
+				"last_error": lastError, "receive_status": receiveStatus, "receive_error": receiveError,
+				"webhook_verified": webhookVerified, "webhook_last_error_date": remoteWebhookLastErrorDate, "pid": os.Getpid(),
+			})
 			a.cleanupBotMessages(ctx, integer(bot["id"]), 0, 8)
 			if !waitContext(ctx, 5*time.Second) {
 				break
@@ -469,12 +534,16 @@ func (a *App) RunBot(ctx context.Context) error {
 			continue
 		}
 		a.cleanupBotMessages(ctx, integer(bot["id"]), 0, 8)
-		a.setWorkerState("bot", Row{"state": "running", "mode": "long_polling", "heartbeat": time.Now().Unix(), "offset": offset, "last_error": nil, "pid": os.Getpid()})
+		a.setWorkerState("bot", Row{
+			"state": "running", "mode": "long_polling", "heartbeat": time.Now().Unix(), "offset": offset,
+			"last_error": nil, "receive_status": "polling_waiting", "receive_error": nil,
+			"webhook_verified": false, "webhook_last_error_date": remoteWebhookLastErrorDate, "pid": os.Getpid(),
+		})
 		a.botPollingMu.Lock()
 		delivery, deliveryErr = a.botDeliveryConfig()
 		if deliveryErr != nil {
 			a.botPollingMu.Unlock()
-			a.setWorkerState("bot", Row{"state": "error", "last_error": "无法读取机器人接收模式，已暂停更新拉取。"})
+			a.setWorkerState("bot", Row{"state": "running", "mode": "unknown", "last_error": "无法读取机器人接收模式，已暂停更新拉取。", "receive_status": "unhealthy", "receive_error": "无法读取本地 Telegram 接收模式配置。", "heartbeat": time.Now().Unix(), "pid": os.Getpid()})
 			if !waitContext(ctx, time.Second) {
 				break
 			}
@@ -505,7 +574,7 @@ func (a *App) RunBot(ctx context.Context) error {
 						specialConflict = true
 						webhookCheckedAt = time.Time{}
 						checkedDeliverySignature = ""
-						a.setWorkerState("bot", Row{"state": "error", "last_error": "Telegram 拒绝长轮询，可能仍配置有 Webhook；请在后台检查接收模式。"})
+						a.setWorkerState("bot", Row{"state": "running", "last_error": "Telegram 拒绝长轮询，可能仍配置有 Webhook；请在后台检查接收模式。", "receive_status": "unhealthy", "receive_error": "Telegram 拒绝了 getUpdates 请求，接收可能与 Webhook 冲突。", "heartbeat": time.Now().Unix(), "pid": os.Getpid()})
 					}
 				}
 				if te.RetryAfter > 0 {
@@ -513,7 +582,7 @@ func (a *App) RunBot(ctx context.Context) error {
 				}
 			}
 			if !errors.Is(e, context.Canceled) && !specialConflict {
-				a.setWorkerState("bot", Row{"state": "error", "last_error": "轮询失败，正在等待重试或新的机器人配置。"})
+				a.setWorkerState("bot", Row{"state": "running", "last_error": "轮询失败，正在等待重试或新的机器人配置。", "receive_status": "unhealthy", "receive_error": "Telegram 长轮询请求失败，系统正在重试。", "heartbeat": time.Now().Unix(), "pid": os.Getpid()})
 			}
 			if !waitContext(ctx, delay) {
 				break
@@ -544,10 +613,19 @@ func (a *App) RunBot(ctx context.Context) error {
 		}
 		if queueErr == nil {
 			offset = nextOffset
-			a.setWorkerState("bot", Row{"offset": offset, "last_update_at": now(), "heartbeat": time.Now().Unix()})
+			a.setWorkerState("bot", Row{
+				"state": "running", "mode": "long_polling", "offset": offset, "last_update_at": now(),
+				"last_poll_success_at": now(), "receive_status": "polling_healthy", "receive_error": nil,
+				"last_error": nil, "heartbeat": time.Now().Unix(), "pid": os.Getpid(),
+			})
 		}
 		a.botPollingMu.Unlock()
 		if queueErr != nil {
+			a.setWorkerState("bot", Row{
+				"state": "running", "mode": "long_polling", "receive_status": "unhealthy",
+				"receive_error": "Telegram 更新暂时无法写入本地队列；游标保持不变并等待重放。",
+				"heartbeat":     time.Now().Unix(), "pid": os.Getpid(),
+			})
 			log.Printf("Bot updates could not be persisted (%T); polling offset held for replay", queueErr)
 			if !waitContext(ctx, time.Second) {
 				break

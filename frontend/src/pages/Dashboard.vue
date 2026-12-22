@@ -62,6 +62,23 @@ const total = computed(
 const max = computed(() =>
   Math.max(1, ...(data.value?.trend?.map((r: any) => r.count) || [])),
 );
+const botHealthTagType = (bot: any) =>
+  !bot?.running
+    ? "info"
+    : !bot.receive_status
+      ? "success"
+    : ["polling_healthy", "webhook_healthy"].includes(bot.receive_status)
+      ? "success"
+      : "warning";
+const botHealthLabel = (bot: any) => {
+  if (!bot?.running) return "进程未运行";
+  if (!bot.receive_status) return "进程运行中";
+  if (["unhealthy", "polling_stale", "worker_offline"].includes(bot.receive_status))
+    return "接收异常";
+  if (bot.receive_status === "webhook_ready") return "Webhook 待回调";
+  if (bot.receive_status === "polling_starting") return "长轮询启动中";
+  return "进程运行中";
+};
 </script>
 <template>
   <div>
@@ -193,9 +210,9 @@ const max = computed(() =>
                 ><el-icon><Promotion /></el-icon></span
               ><el-tag
                 v-if="data.bot.running !== undefined"
-                :type="data.bot.running ? 'success' : 'info'"
+                :type="botHealthTagType(data.bot)"
                 effect="light"
-                >{{ data.bot.running ? "运行中" : "未运行" }}</el-tag
+                >{{ botHealthLabel(data.bot) }}</el-tag
               >
             </div>
             <h3>Telegram 机器人</h3>

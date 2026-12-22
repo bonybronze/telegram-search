@@ -26,6 +26,9 @@ const (
 	botUpdatePriorityScan    = 4096
 	botUpdatePriorityLimit   = 64
 	botUpdatePriorityBurst   = 2
+	// Queue status is informational. Cap its count probes so opening the admin
+	// page never scans an unbounded backlog or the retained dead-letter history.
+	botQueueStatusCountLimit = 1000
 	botUpdateLease           = 2 * time.Minute
 	botUpdateMaxAttempts     = int64(5)
 	botUpdateSettleDelay     = 250 * time.Millisecond
@@ -71,23 +74,72 @@ func (a *App) enqueueBotUpdate(ctx context.Context, update, bot Row, credentialV
 
 func (a *App) botQueueStatus(botID int64) Row {
 	if botID <= 0 {
-		return Row{"pending": int64(0), "processing": int64(0), "dead": int64(0), "oldest_pending_seconds": int64(0)}
-	}
-	row, err := one(a.DB, `SELECT
-		SUM(state='pending') AS pending,
-		SUM(state='running') AS processing,
-		SUM(state='dead') AS dead,
-		COALESCE(GREATEST(0,UNIX_TIMESTAMP()-MIN(CASE WHEN state='pending' THEN UNIX_TIMESTAMP(created_at) END)),0) AS oldest_pending_seconds
-		FROM ts_bot_update_queue WHERE bot_id=? AND state IN('pending','running','dead')`, botID)
-	if err != nil || row == nil {
-		return Row{"pending": int64(0), "processing": int64(0), "dead": int64(0), "oldest_pending_seconds": int64(0)}
-	}
-	for _, key := range []string{"pending", "processing", "dead", "oldest_pending_seconds"} {
-		if row[key] == nil {
-			row[key] = int64(0)
+		return Row{
+			"available": true,
+			"pending":   int64(0), "pending_capped": false,
+			"processing": int64(0), "processing_capped": false,
+			"dead": int64(0), "dead_capped": false,
+			"oldest_pending_seconds": int64(0),
 		}
 	}
-	return row
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Each branch is an index-only range lookup over (bot_id,state,...), and
+	// stops after limit+1 rows. The extra row tells the UI to show "1000+".
+	// This avoids the previous SUM/MIN over every retained queue row.
+	rows, err := a.DB.QueryContext(ctx, `SELECT state,id FROM (
+		(SELECT 'pending' AS state,id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending)
+			WHERE bot_id=? AND state='pending' LIMIT ?)
+		UNION ALL
+		(SELECT 'running' AS state,id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending)
+			WHERE bot_id=? AND state='running' LIMIT ?)
+		UNION ALL
+		(SELECT 'dead' AS state,id FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending)
+			WHERE bot_id=? AND state='dead' LIMIT ?)
+	) AS queue_sample`,
+		botID, botQueueStatusCountLimit+1,
+		botID, botQueueStatusCountLimit+1,
+		botID, botQueueStatusCountLimit+1,
+	)
+	if err != nil {
+		return Row{"available": false}
+	}
+	defer rows.Close()
+	counts := map[string]int64{"pending": 0, "running": 0, "dead": 0}
+	for rows.Next() {
+		var state string
+		var id int64
+		if err := rows.Scan(&state, &id); err != nil {
+			return Row{"available": false}
+		}
+		if _, ok := counts[state]; ok {
+			counts[state]++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Row{"available": false}
+	}
+
+	oldestPendingSeconds := int64(0)
+	err = a.DB.QueryRowContext(ctx, `SELECT GREATEST(0,TIMESTAMPDIFF(SECOND,created_at,NOW()))
+		FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending_age)
+		WHERE bot_id=? AND state='pending'
+		ORDER BY created_at ASC LIMIT 1`, botID).Scan(&oldestPendingSeconds)
+	if err != nil && err != sql.ErrNoRows {
+		return Row{"available": false}
+	}
+
+	return Row{
+		"available":              true,
+		"pending":                min(counts["pending"], int64(botQueueStatusCountLimit)),
+		"pending_capped":         counts["pending"] > botQueueStatusCountLimit,
+		"processing":             min(counts["running"], int64(botQueueStatusCountLimit)),
+		"processing_capped":      counts["running"] > botQueueStatusCountLimit,
+		"dead":                   min(counts["dead"], int64(botQueueStatusCountLimit)),
+		"dead_capped":            counts["dead"] > botQueueStatusCountLimit,
+		"oldest_pending_seconds": oldestPendingSeconds,
+	}
 }
 
 // Discover only runnable chats, not arbitrary due followers. Aggregate active
@@ -887,11 +939,55 @@ func (a *App) RunBotUpdateQueue(ctx context.Context) {
 		workers.Add(2)
 		go func() {
 			defer workers.Done()
-			a.dispatchBotUpdates(workerCtx, nextBotID)
+			backoff := time.Second
+			for workerCtx.Err() == nil {
+				panicked := runRecovered("telegram update dispatcher", func() {
+					a.dispatchBotUpdates(workerCtx, nextBotID)
+				})
+				if workerCtx.Err() != nil {
+					return
+				}
+				if panicked {
+					log.Printf("Telegram update dispatcher will restart in %s", backoff)
+				} else {
+					log.Printf("Telegram update dispatcher exited unexpectedly; restarting in %s", backoff)
+				}
+				if !supervisorBackoff(workerCtx, backoff) {
+					return
+				}
+				if backoff < 30*time.Second {
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
+			}
 		}()
 		go func() {
 			defer workers.Done()
-			a.runBotQueueMonitor(workerCtx, nextBotID)
+			backoff := time.Second
+			for workerCtx.Err() == nil {
+				panicked := runRecovered("telegram queue monitor", func() {
+					a.runBotQueueMonitor(workerCtx, nextBotID)
+				})
+				if workerCtx.Err() != nil {
+					return
+				}
+				if panicked {
+					log.Printf("Telegram queue monitor will restart in %s", backoff)
+				} else {
+					log.Printf("Telegram queue monitor exited unexpectedly; restarting in %s", backoff)
+				}
+				if !supervisorBackoff(workerCtx, backoff) {
+					return
+				}
+				if backoff < 30*time.Second {
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
+			}
 		}()
 	}
 	reconcile := func() {

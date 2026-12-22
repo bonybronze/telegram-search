@@ -84,7 +84,7 @@ func main() {
 		_ = json.NewEncoder(os.Stdout).Encode(report)
 		return
 	case "bot":
-		if e = a.RunBot(ctx); e != nil {
+		if e = a.RunBotSupervisor(ctx); e != nil {
 			log.Fatal(e)
 		}
 		return
@@ -126,10 +126,7 @@ func runWeb(ctx context.Context, cancel context.CancelFunc, root, address, comma
 			if a == nil {
 				return
 			}
-			if e := a.RunBot(ctx); e != nil {
-				log.Print(e)
-				cancel()
-			}
+			_ = a.RunBotSupervisor(ctx)
 		}()
 		go func() {
 			defer wg.Done()

@@ -29,10 +29,24 @@ type DeliveryState = {
     ip_address?: string;
   };
   queue?: {
+    available?: boolean;
     pending?: number;
+    pending_capped?: boolean;
     processing?: number;
+    processing_capped?: boolean;
     dead?: number;
+    dead_capped?: boolean;
     oldest_pending_seconds?: number;
+  };
+  worker?: {
+    running?: boolean;
+    mode?: string;
+    receive_status?: string;
+    receive_verified?: boolean;
+    receive_error?: string;
+    last_poll_success_at?: string;
+    last_webhook_received_at?: string;
+    webhook_verified?: boolean;
   };
 };
 
@@ -89,6 +103,35 @@ const statusLabel = computed(
     statusLabels[state.value?.status || ""] ||
     (isWebhook.value ? "Webhook 模式" : "长轮询模式"),
 );
+const receiveStatusLabels: Record<string, string> = {
+  polling_healthy: "长轮询正常",
+  polling_starting: "长轮询启动中",
+  polling_stale: "长轮询超时",
+  webhook_healthy: "Webhook 已收到回调",
+  webhook_ready: "Webhook 配置已核验，等待回调",
+  webhook_unverified: "Webhook 尚未核验",
+  unhealthy: "Telegram 接收异常",
+  receive_paused: "Telegram 接收已暂停",
+  worker_offline: "工作进程未运行",
+  unknown: "接收状态未知",
+};
+const receiveStatusType = computed(() =>
+  ["polling_healthy", "webhook_healthy"].includes(
+    state.value.worker?.receive_status || "",
+  )
+    ? "success"
+    : ["webhook_ready", "polling_starting"].includes(
+          state.value.worker?.receive_status || "",
+        )
+      ? "info"
+      : "warning",
+);
+const receiveStatusLabel = computed(
+  () =>
+    receiveStatusLabels[state.value.worker?.receive_status || ""] ||
+    state.value.worker?.receive_status ||
+    "状态未知",
+);
 const stateWarning = computed(
   () =>
     !!state.value?.last_error ||
@@ -109,6 +152,14 @@ const oldestPending = computed(() => {
   if (value < 60) return `${Math.floor(value)} 秒`;
   return `${Math.floor(value / 60)} 分 ${Math.floor(value % 60)} 秒`;
 });
+function queueCount(
+  value: number | undefined,
+  capped: boolean | undefined,
+  available: boolean | undefined,
+) {
+  if (available === false || value === undefined) return "—";
+  return `${value.toLocaleString()}${capped ? "+" : ""}`;
+}
 
 function applyState(value: DeliveryState, syncForm: boolean) {
   state.value = value;
@@ -379,6 +430,36 @@ defineExpose({ refresh });
         </dl>
       </div>
 
+      <div v-if="state.worker" class="delivery-monitor delivery-receive">
+        <div class="delivery-monitor-heading">
+          <strong>Telegram 更新接收</strong>
+          <el-tag :type="receiveStatusType">{{
+            receiveStatusLabel
+          }}</el-tag>
+        </div>
+        <p v-if="state.worker.receive_error" class="field-help">
+          {{ state.worker.receive_error }}
+        </p>
+        <div class="delivery-stats">
+          <div v-if="state.mode === 'long_polling'">
+            <span>最近成功长轮询</span>
+            <strong>{{
+              state.worker.last_poll_success_at
+                ? dateTime(state.worker.last_poll_success_at)
+                : "尚无成功记录"
+            }}</strong>
+          </div>
+          <div v-if="state.mode === 'webhook'">
+            <span>最近成功入队回调</span>
+            <strong>{{
+              state.worker.last_webhook_received_at
+                ? dateTime(state.worker.last_webhook_received_at)
+                : "本进程尚未收到回调"
+            }}</strong>
+          </div>
+        </div>
+      </div>
+
       <div
         v-if="state.remote || state.queue"
         class="delivery-monitor"
@@ -394,22 +475,48 @@ defineExpose({ refresh });
           </div>
           <div v-if="state.queue">
             <span>队列待处理</span
-            ><strong>{{ state.queue.pending ?? "—" }}</strong>
+            ><strong>{{
+              queueCount(
+                state.queue.pending,
+                state.queue.pending_capped,
+                state.queue.available,
+              )
+            }}</strong>
           </div>
           <div v-if="state.queue">
             <span>正在处理</span
-            ><strong>{{ state.queue.processing ?? "—" }}</strong>
+            ><strong>{{
+              queueCount(
+                state.queue.processing,
+                state.queue.processing_capped,
+                state.queue.available,
+              )
+            }}</strong>
           </div>
           <div
             v-if="state.queue"
-            :class="{ 'delivery-stat-warning': Number(state.queue.dead) > 0 }"
+            :class="{
+              'delivery-stat-warning':
+                state.queue.available !== false &&
+                Number(state.queue.dead) > 0,
+            }"
           >
             <span>失败待排查</span
-            ><strong>{{ state.queue.dead ?? "—" }}</strong>
+            ><strong>{{
+              queueCount(
+                state.queue.dead,
+                state.queue.dead_capped,
+                state.queue.available,
+              )
+            }}</strong>
           </div>
         </div>
         <p
-          v-if="state.queue && Number(state.queue.pending) > 0"
+          v-if="
+            state.queue?.available !== false &&
+            state.queue &&
+            Number(state.queue.pending) > 0
+          "
           class="delivery-pending-age"
         >
           <el-icon><Clock /></el-icon>最早待处理消息已等待 {{ oldestPending }}
@@ -564,6 +671,9 @@ defineExpose({ refresh });
 }
 .delivery-monitor {
   margin-top: 24px;
+}
+.delivery-receive .delivery-stats strong {
+  font-size: 13px;
 }
 .delivery-monitor-heading {
   display: flex;

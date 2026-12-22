@@ -56,6 +56,24 @@ const descriptions: Record<string, string> = {
   settings: "让站点和机器人，按照你的方式运行。",
   logs: "每一次管理操作，都有迹可循。",
 };
+const botReceiveLabels: Record<string, string> = {
+  polling_healthy: "长轮询正常",
+  polling_starting: "长轮询启动中",
+  polling_stale: "长轮询已超时",
+  webhook_healthy: "Webhook 已收到回调",
+  webhook_ready: "Webhook 配置已核验，等待回调",
+  webhook_unverified: "Webhook 尚未核验",
+  unhealthy: "Telegram 接收异常",
+  receive_paused: "Telegram 接收已暂停",
+  worker_offline: "工作进程未运行",
+  unknown: "接收状态未知",
+};
+const botReceiveTagType = (status: string) =>
+  ["polling_healthy", "webhook_healthy"].includes(status)
+    ? "success"
+    : status === "webhook_ready" || status === "polling_starting"
+      ? "info"
+      : "warning";
 const labels: Record<string, string> = {
   submissions: "CONTENT REVIEW",
   categories: "CATEGORIES",
@@ -780,16 +798,24 @@ function reset() {
                 :type="data.running ? 'success' : 'warning'"
                 >{{
                   data.running
-                    ? "运行中"
+                    ? "进程运行中"
                     : data.state === "starting"
                       ? "正在连接"
-                      : "未运行"
+                      : "进程未运行"
                 }}</el-tag
               >
             </div>
             <el-descriptions :column="1" border
               ><el-descriptions-item v-if="read('mode')" label="连接方式"
                 >{{ data.mode === 'webhook' ? 'Webhook 实时推送' : data.mode === 'long_polling' ? '长轮询' : '等待配置' }}</el-descriptions-item
+              ><el-descriptions-item
+                v-if="read('receive_status')"
+                label="Telegram 接收健康"
+                ><el-tag :type="botReceiveTagType(data.receive_status)">{{
+                  botReceiveLabels[data.receive_status] ||
+                  data.receive_status ||
+                  "状态未知"
+                }}</el-tag></el-descriptions-item
               ><el-descriptions-item label="Bot ID">{{
                 data.id || "尚未验证"
               }}</el-descriptions-item
@@ -807,10 +833,28 @@ function reset() {
                 v-if="read('last_update_at')"
                 label="最近交互"
                 >{{ dateTime(data.last_update_at) }}</el-descriptions-item
+              ><el-descriptions-item
+                v-if="read('last_poll_success_at') && data.last_poll_success_at"
+                label="最近成功长轮询"
+                >{{ dateTime(data.last_poll_success_at) }}</el-descriptions-item
+              ><el-descriptions-item
+                v-if="read('last_webhook_received_at')"
+                label="最近 Webhook 回调"
+                >{{
+                  data.last_webhook_received_at
+                    ? dateTime(data.last_webhook_received_at)
+                    : "本进程尚未收到回调"
+                }}</el-descriptions-item
               ></el-descriptions
             >
             <div v-if="data.last_error" class="form-alert">
               {{ data.last_error }}
+            </div>
+            <div
+              v-if="read('receive_error') && data.receive_error"
+              class="form-alert"
+            >
+              {{ data.receive_error }}
             </div>
             <div
               v-if="auth.can('bot_menu.read') || data.username"

@@ -106,6 +106,17 @@ func (a *App) botDeliveryStatus(r *http.Request) Row {
 	if str(config["mode"]) == "" {
 		config["mode"] = "long_polling"
 	}
+	workerState := a.botState()
+	config["worker"] = Row{
+		"running":                  workerState["running"],
+		"mode":                     workerState["mode"],
+		"receive_status":           workerState["receive_status"],
+		"receive_verified":         workerState["receive_verified"],
+		"receive_error":            workerState["receive_error"],
+		"last_poll_success_at":     workerState["last_poll_success_at"],
+		"last_webhook_received_at": workerState["last_webhook_received_at"],
+		"webhook_verified":         workerState["webhook_verified"],
+	}
 	credential, credentialErr := a.botCredentials()
 	if credentialErr != nil || str(credential["token"]) == "" {
 		if str(config["mode"]) == "long_polling" {
@@ -210,7 +221,7 @@ func projectBotWebhookRemote(remote Row) Row {
 
 func publicBotDeliveryState(config Row) Row {
 	out := Row{}
-	for _, key := range []string{"mode", "status", "url", "suggested_url", "max_connections", "updated_at", "secret_configured", "remote", "queue", "last_error"} {
+	for _, key := range []string{"mode", "status", "url", "suggested_url", "max_connections", "updated_at", "secret_configured", "remote", "queue", "worker", "last_error"} {
 		if value, ok := config[key]; ok {
 			out[key] = value
 		}
@@ -428,6 +439,7 @@ func (a *App) RegisterTelegramWebhook() {
 			Fail(w, 503, "Webhook 消息暂时无法排队，Telegram 可以稍后重试。")
 			return
 		}
+		a.botWebhookReceipts.record(str(credential["version"]), time.Now())
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(Row{"ok": true})
 	})

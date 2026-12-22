@@ -47,6 +47,42 @@ func queueFixtureRow(botID, updateID, chatID int64, state string) Row {
 	}
 }
 
+func TestBotQueueStatusCapsLargeBacklogsMySQL(t *testing.T) {
+	a := newCatalogKeywordSearchFixture(t)
+	const botID = int64(42001)
+	const otherBotID = int64(42002)
+	rows := make([]Row, 0, 3*(botQueueStatusCountLimit+1)+25)
+	for i := int64(1); i <= botQueueStatusCountLimit+1; i++ {
+		rows = append(rows, queueFixtureRow(botID, i, i, "pending"))
+		rows = append(rows, queueFixtureRow(botID, 10_000+i, 20_000+i, "running"))
+		rows = append(rows, queueFixtureRow(botID, 20_000+i, 40_000+i, "dead"))
+	}
+	for i := int64(1); i <= 25; i++ {
+		rows = append(rows, queueFixtureRow(otherBotID, i, 60_000+i, "pending"))
+	}
+	insertBotUpdateQueueRows(t, a, rows)
+
+	old := time.Now().Add(-130 * time.Second).In(location).Format("2006-01-02 15:04:05")
+	if _, err := a.DB.Exec(`UPDATE ts_bot_update_queue SET created_at=? WHERE bot_id=? AND update_id=1`, old, botID); err != nil {
+		t.Fatal(err)
+	}
+	status := a.botQueueStatus(botID)
+	if !boolean(status["available"]) {
+		t.Fatalf("queue status unavailable: %#v", status)
+	}
+	for _, field := range []string{"pending", "processing", "dead"} {
+		if got := integer(status[field]); got != botQueueStatusCountLimit {
+			t.Errorf("%s=%d, want capped count %d", field, got, botQueueStatusCountLimit)
+		}
+		if !boolean(status[field+"_capped"]) {
+			t.Errorf("%s count did not report that it was capped", field)
+		}
+	}
+	if got := integer(status["oldest_pending_seconds"]); got < 120 {
+		t.Errorf("oldest pending age=%d seconds, want at least 120", got)
+	}
+}
+
 func TestBotUpdateQueueClaimKeepsChatOrderWithLargeHistoryMySQL(t *testing.T) {
 	app := newCatalogKeywordSearchFixture(t)
 	const botID = int64(9053974590)

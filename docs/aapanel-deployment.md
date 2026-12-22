@@ -86,3 +86,7 @@ curl -fsS https://idcso.iid.hk/healthz
 `all` 模式下 `/healthz` 只检查进程、数据库和队列监控线程是否存活；队列拥堵不会让 aaPanel 将进程判死并反复重启。队列 SLO 状态单独写入 `Bot queue monitor` 日志，每 15 秒采样。`congestion=healthy|congested|critical|unknown` 是拥堵状态，`oldest_pending_age_s` 根据最早待处理记录的 `created_at` 计算，即使仍持续处理也会在 30 秒后标记拥堵、120 秒后标记严重；`pending_due_sample_capped`、`expired_lease_sample_capped` 是有明确上限的样本数量，不是队列总量；`oldest_due_s` 是到期时间年龄而不是入队年龄；`last_15s_ok`、`failed`、`claim_errors`、`finish_errors` 为上一采样周期计数。`botQueueCongestionStatus()` 为后续独立队列 readiness/管理接口提供状态快照；当前以日志观察拥堵，不能将该状态复用为 aaPanel liveness 检查。`Bot group start` 的 `sent=true` 表示 Telegram 已接受群面板发送请求。HTTP 200 或队列 `done` 本身不代表回复成功。
 
 队列年龄使用 `idx_bot_update_pending_age(bot_id,state,created_at,id)` 做覆盖索引单行定位，探测不对百万级队列表执行无界 `COUNT` 或 `GROUP BY`。`035_bot_update_priority_lane` 会让后台数据库升级页显示待升级状态；升级会幂等补齐队列索引，旧安装请在重启服务前运行 `migrate` 或点击后台「数据库升级」。首次创建仍需按表规模预留 MySQL 在线 DDL 时间和磁盘空间。
+
+机器人连接页的队列数量是有界样本，不是精确总数；超过 1000 条时显示 `1000+`。数据库探测失败或超时会显示 `—`，不会误报为零。
+
+Telegram 接收器和更新队列使用监督循环。遇到数据库短暂不可用、启动锁交接、网络异常或后台协程 panic 时，会保留 HTTP 服务并按 1、2、4…最多 30 秒退避自动拉起；不会因为一次接收异常直接停止整站。后台「机器人连接」中的“进程运行中”与“Telegram 接收健康”是两个独立指标，排查时必须同时确认。
