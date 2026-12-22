@@ -534,13 +534,32 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 	defer cancel()
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
+		if isSearchTimeoutError(err) {
+			return searchCandidateSet{Candidates: []cachedSearchCandidate{}, TotalCapped: true}, nil
+		}
 		return nil, err
 	}
 	defer tx.Rollback()
 	result := searchCandidateSet{Candidates: []cachedSearchCandidate{}}
+	// Any timeout after a bounded candidate window has been produced should
+	// return that window (or an empty capped result) instead of surfacing a 503.
+	// A later request can refill the cache once MySQL recovers.
+	timeoutResult := func() (any, error) {
+		if result.Candidates == nil {
+			result.Candidates = []cachedSearchCandidate{}
+		}
+		if result.Total < int64(len(result.Candidates)) {
+			result.Total = int64(len(result.Candidates))
+		}
+		result.TotalCapped = true
+		return result, nil
+	}
 	if keyword != "" {
 		if bounded, handled, boundedErr := a.loadBoundedBroadCandidates(ctx, tx, keyword, where, args); handled {
 			if boundedErr != nil {
+				if isSearchTimeoutError(boundedErr) {
+					return timeoutResult()
+				}
 				return nil, boundedErr
 			}
 			if err = tx.Commit(); err != nil {
@@ -548,6 +567,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 				// deadline fired while committing. Do not turn an already
 				// computed candidate window into a user-visible 503.
 				if ctx.Err() != nil {
+					return bounded, nil
+				}
+				if isSearchTimeoutError(err) {
 					return bounded, nil
 				}
 				return nil, err
@@ -562,6 +584,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 				if queryErr != nil {
 					if resourceSearchIndexMissing(queryErr) {
 						break
+					}
+					if isSearchTimeoutError(queryErr) {
+						return timeoutResult()
 					}
 					return nil, queryErr
 				}
@@ -579,6 +604,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 				}
 				_ = rows.Close()
 				if err != nil {
+					if isSearchTimeoutError(err) {
+						return timeoutResult()
+					}
 					return nil, err
 				}
 			}
@@ -597,6 +625,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 			result.Total = int64(len(result.Candidates))
 			result.TotalCapped = len(result.Candidates) >= searchWindowLimit
 			if err = tx.Commit(); err != nil {
+				if isSearchTimeoutError(err) {
+					return result, nil
+				}
 				return nil, err
 			}
 			return result, nil
@@ -604,12 +635,18 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 	}
 	if keyword == "" {
 		if err = tx.QueryRowContext(ctx, "SELECT /*+ MAX_EXECUTION_TIME(5000) */ COUNT(*) FROM ts_resources r WHERE "+where, args...).Scan(&result.Total); err != nil {
+			if isSearchTimeoutError(err) {
+				return timeoutResult()
+			}
 			return nil, err
 		}
 		// Empty queries take a covering/range index for IDs; never stream the
 		// entire catalog or materialize a million-row window-function result.
 		rows, err := tx.QueryContext(ctx, "SELECT /*+ MAX_EXECUTION_TIME(5000) */ r.id FROM ts_resources r WHERE "+where+" ORDER BY r.id DESC LIMIT ?", append(append([]any{}, args...), searchWindowLimit)...)
 		if err != nil {
+			if isSearchTimeoutError(err) {
+				return timeoutResult()
+			}
 			return nil, err
 		}
 		for rows.Next() {
@@ -624,6 +661,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 		}
 		_ = rows.Close()
 		if err != nil {
+			if isSearchTimeoutError(err) {
+				return timeoutResult()
+			}
 			return nil, err
 		}
 	} else {
@@ -646,6 +686,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 				continue
 			}
 			if queryErr != nil {
+				if isSearchTimeoutError(queryErr) {
+					return timeoutResult()
+				}
 				return nil, queryErr
 			}
 			for rows.Next() {
@@ -660,6 +703,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 			}
 			_ = rows.Close()
 			if err != nil {
+				if isSearchTimeoutError(err) {
+					return timeoutResult()
+				}
 				return nil, err
 			}
 			if len(result.Candidates) > 0 || !indexed {
@@ -695,6 +741,9 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 		}
 	}
 	if err = tx.Commit(); err != nil {
+		if isSearchTimeoutError(err) {
+			return result, nil
+		}
 		return nil, err
 	}
 	return result, nil

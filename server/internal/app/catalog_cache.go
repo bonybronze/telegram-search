@@ -159,19 +159,38 @@ type catalogCacheLoader func(context.Context, *sql.Conn) (any, error)
 func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	version, err := a.catalogVersion(ctx)
+	searchCandidates := strings.HasPrefix(key, "candidates:")
+	// Candidate snapshots are the latency-sensitive path. A busy MySQL pool
+	// should not spend the whole request budget waiting just to read the
+	// generation before we can run the bounded search itself.
+	versionCtx := ctx
+	var versionCancel context.CancelFunc
+	if searchCandidates {
+		versionCtx, versionCancel = context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer versionCancel()
+	}
+	version, err := a.catalogVersion(versionCtx)
 	if err != nil {
+		if searchCandidates && isSearchTimeoutError(err) {
+			return a.catalogDirectJSON(load)
+		}
 		return nil, err
 	}
 	cacheKey := hash("catalog-v1:" + key)
 	if version == 0 {
 		conn, err := a.DB.Conn(ctx)
 		if err != nil {
+			if searchCandidates && isSearchTimeoutError(err) {
+				return a.catalogDirectJSON(load)
+			}
 			return nil, err
 		}
 		defer conn.Close()
 		value, err := load(ctx, conn)
 		if err != nil {
+			if searchCandidates && isSearchTimeoutError(err) {
+				return a.catalogDirectJSON(load)
+			}
 			return nil, err
 		}
 		return json.Marshal(value)
@@ -204,11 +223,22 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 	state.flights[memoryKey] = flight
 	state.mu.Unlock()
 
-	payload, expires, err := a.fillCatalogCache(ctx, state, cacheKey, version, load)
+	payload, expires, err := a.fillCatalogCache(ctx, state, cacheKey, version, load, searchCandidates)
 	servedStale := false
 	if err != nil {
 		state.failures.Add(1)
 		if isSearchTimeoutError(err) {
+			if searchCandidates {
+				// A cache read/lock/write timeout must not discard a bounded
+				// search result. Retry once without the shared cache using a
+				// fresh deadline; the result remains safe even if this process
+				// cannot currently update ts_catalog_cache.
+				if direct, directErr := a.catalogDirectJSON(load); directErr == nil {
+					payload, expires, err = direct, time.Now().Add(time.Second), nil
+				}
+			}
+		}
+		if err != nil && isSearchTimeoutError(err) {
 			// A previous successful load for this exact generation is safe to
 			// serve briefly: writes bump the generation before they commit, so
 			// this never crosses a catalog mutation boundary.
@@ -231,6 +261,24 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 	return payload, err
 }
 
+// catalogDirectJSON is a last-resort candidate loader. It intentionally skips
+// the generation/cache tables so a transient cache lock or version read
+// timeout cannot turn a bounded search into a user-visible 503.
+func (a *App) catalogDirectJSON(load catalogCacheLoader) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	conn, err := a.DB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	value, err := load(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(value)
+}
+
 func readCatalogCache(ctx context.Context, conn *sql.Conn, key string, version int64) ([]byte, time.Time, error) {
 	var payload []byte
 	var timestamp any
@@ -249,7 +297,7 @@ func readCatalogCache(ctx context.Context, conn *sql.Conn, key string, version i
 	return payload, expires, nil
 }
 
-func (a *App) fillCatalogCache(ctx context.Context, state *catalogCacheState, key string, version int64, load catalogCacheLoader) ([]byte, time.Time, error) {
+func (a *App) fillCatalogCache(ctx context.Context, state *catalogCacheState, key string, version int64, load catalogCacheLoader, allowTransientWrite bool) ([]byte, time.Time, error) {
 	// Do not hold a pool connection while waiting for this process's fill slot.
 	select {
 	case state.fills <- struct{}{}:
@@ -319,6 +367,12 @@ func (a *App) fillCatalogCache(ctx context.Context, state *catalogCacheState, ke
 		expires_at=IF(VALUES(version)>=version,VALUES(expires_at),expires_at),
 		version=GREATEST(version,VALUES(version))`,
 		key, version, payload, expires.In(location).Format("2006-01-02 15:04:05"))
+	if err != nil && allowTransientWrite && isSearchTimeoutError(err) {
+		// The payload has already been computed successfully. Keep it in the
+		// in-process cache and let the caller return it instead of propagating
+		// a timeout from the optional shared-cache write.
+		return payload, expires, nil
+	}
 	return payload, expires, err
 }
 
