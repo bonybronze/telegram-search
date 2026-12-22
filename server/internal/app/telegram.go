@@ -636,7 +636,7 @@ func (a *App) RunBot(ctx context.Context) error {
 }
 func (a *App) processBotUpdate(ctx context.Context, u, bot Row) error {
 	updateID := integer(u["update_id"])
-	done, err := one(a.DB, "SELECT state FROM ts_bot_updates WHERE bot_id=? AND update_id=?", bot["id"], updateID)
+	done, err := oneContext(ctx, a.DB, "SELECT state FROM ts_bot_updates WHERE bot_id=? AND update_id=?", bot["id"], updateID)
 	if err != nil {
 		return err
 	}
@@ -644,7 +644,7 @@ func (a *App) processBotUpdate(ctx context.Context, u, bot Row) error {
 	if state := str(done["state"]); state == "done" || state == "ignored" {
 		return nil
 	}
-	_, err = a.DB.Exec("INSERT INTO ts_bot_updates(bot_id,update_id,state,created_at) VALUES(?,?,'processing',?) ON DUPLICATE KEY UPDATE state='processing'", bot["id"], updateID, now())
+	_, err = a.DB.ExecContext(ctx, "INSERT INTO ts_bot_updates(bot_id,update_id,state,created_at) VALUES(?,?,'processing',?) ON DUPLICATE KEY UPDATE state='processing'", bot["id"], updateID, now())
 	if err != nil {
 		return err
 	}
@@ -654,7 +654,7 @@ func (a *App) processBotUpdate(ctx context.Context, u, bot Row) error {
 			return err
 		}
 	}
-	_, err = a.DB.Exec("UPDATE ts_bot_updates SET state='done',completed_at=? WHERE bot_id=? AND update_id=?", now(), bot["id"], updateID)
+	_, err = a.DB.ExecContext(ctx, "UPDATE ts_bot_updates SET state='done',completed_at=? WHERE bot_id=? AND update_id=?", now(), bot["id"], updateID)
 	return err
 }
 func iconCatalog(root string) Row {

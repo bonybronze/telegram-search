@@ -30,6 +30,11 @@ type Queryer interface {
 	QueryRow(string, ...any) *sql.Row
 }
 
+type ContextQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 type App struct {
 	DB                    *sql.DB
 	Root                  string
@@ -177,6 +182,53 @@ func one(db Queryer, statement string, args ...any) (Row, error) {
 	}
 	return rows[0], nil
 }
+
+func queryContext(ctx context.Context, db ContextQueryer, statement string, args ...any) ([]Row, error) {
+	rs, err := db.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	cols, err := rs.Columns()
+	if err != nil {
+		return nil, err
+	}
+	out := []Row{}
+	for rs.Next() {
+		values := make([]any, len(cols))
+		ptrs := make([]any, len(values))
+		for i := range values {
+			ptrs[i] = &values[i]
+		}
+		if err = rs.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		row := Row{}
+		for i, key := range cols {
+			value := values[i]
+			if b, ok := value.([]byte); ok {
+				value = string(b)
+			}
+			if t, ok := value.(time.Time); ok {
+				value = t.In(location).Format("2006-01-02 15:04:05")
+			}
+			row[key] = value
+		}
+		out = append(out, row)
+	}
+	return out, rs.Err()
+}
+
+func oneContext(ctx context.Context, db ContextQueryer, statement string, args ...any) (Row, error) {
+	rows, err := queryContext(ctx, db, statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return rows[0], nil
+}
 func JSON(w http.ResponseWriter, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(Row{"code": 0, "message": "ok", "data": data})
@@ -297,8 +349,8 @@ func databaseConfig(env map[string]string) *mysql.Config {
 	c.Loc = location
 	c.ParseTime = true
 	c.Timeout = 5 * time.Second
-	c.ReadTimeout = 30 * time.Second
-	c.WriteTimeout = 30 * time.Second
+	c.ReadTimeout = time.Duration(envInt(env, "database.read_timeout_seconds", 10, 3, 120)) * time.Second
+	c.WriteTimeout = time.Duration(envInt(env, "database.write_timeout_seconds", 10, 3, 120)) * time.Second
 	_ = c.Apply(mysql.Charset("utf8mb4", ""))
 	c.Params = map[string]string{"time_zone": "'+08:00'"}
 	return c
@@ -311,9 +363,15 @@ func openDatabase(env map[string]string) (*sql.DB, error) {
 		return nil, errors.New("database configuration invalid")
 	}
 	db := sql.OpenDB(connector)
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(10)
-	db.SetConnMaxLifetime(5 * time.Minute)
+	maxOpen := envInt(env, "database.max_open_conns", 32, 8, 256)
+	maxIdle := envInt(env, "database.max_idle_conns", maxOpen/2, 2, maxOpen)
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
+	// Recycle connections before MySQL/NAT idle timeouts can leave a socket
+	// half-open. These defaults are overridable in the installer-generated
+	// .env and keep queue workers from inheriting a stale packet read.
+	db.SetConnMaxLifetime(time.Duration(envInt(env, "database.conn_max_lifetime_seconds", 900, 60, 86400)) * time.Second)
+	db.SetConnMaxIdleTime(time.Duration(envInt(env, "database.conn_max_idle_seconds", 120, 15, 3600)) * time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if e = db.PingContext(ctx); e != nil {
@@ -321,6 +379,17 @@ func openDatabase(env map[string]string) (*sql.DB, error) {
 		return nil, errors.New("database unavailable; verify local .env")
 	}
 	return db, nil
+}
+
+func envInt(env map[string]string, key string, fallback, minValue, maxValue int) int {
+	value, err := strconv.Atoi(strings.TrimSpace(env[key]))
+	if err != nil || value < minValue {
+		return fallback
+	}
+	if value > maxValue {
+		return maxValue
+	}
+	return value
 }
 func (a *App) Register() {
 	a.RegisterAuth()

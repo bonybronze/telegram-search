@@ -12,7 +12,11 @@ import (
 	"time"
 )
 
-const searchWindowLimit = 5000
+const (
+	searchWindowLimit      = 5000
+	searchCountProbeLimit  = searchWindowLimit + 1
+	searchCountProbeBudget = 2 * time.Second
+)
 
 type cachedSearchCandidate struct {
 	ID        int64 `json:"id"`
@@ -20,8 +24,9 @@ type cachedSearchCandidate struct {
 }
 
 type searchCandidateSet struct {
-	Candidates []cachedSearchCandidate `json:"candidates"`
-	Total      int64                   `json:"total"`
+	Candidates  []cachedSearchCandidate `json:"candidates"`
+	Total       int64                   `json:"total"`
+	TotalCapped bool                    `json:"total_capped,omitempty"`
 }
 
 type searchCandidate struct {
@@ -282,7 +287,14 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 			statement, bindings, indexed := searchCandidateStatement(keyword, where, args, useIndex)
 			// Ranking/counting stays inside MySQL. Only a bounded candidate pool
 			// crosses the network, even for a keyword matching a million rows.
-			rows, queryErr := tx.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(5000) SET_VAR(tmp_table_size=67108864) */ matches.id,matches.relevance,COUNT(*) OVER() AS total
+			// Do not use COUNT(*) OVER() here.  It forces MySQL to materialize and
+			// rank the complete match set before returning the first page.  On a
+			// broad query ("香港服务器", "AI", etc.) that made an otherwise
+			// index-backed search hit the five-second request deadline.  Candidate
+			// IDs and the bounded count probe below are independent and both are
+			// capped, so the first page can return as soon as the top window is
+			// ready.
+			rows, queryErr := tx.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(5000) SET_VAR(tmp_table_size=67108864) */ matches.id,matches.relevance
 				FROM (`+statement+`) AS matches
 				ORDER BY matches.relevance DESC,matches.id DESC LIMIT ?`,
 				append(bindings, searchWindowLimit)...)
@@ -294,7 +306,7 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 			}
 			for rows.Next() {
 				var candidate cachedSearchCandidate
-				if err = rows.Scan(&candidate.ID, &candidate.Relevance, &result.Total); err != nil {
+				if err = rows.Scan(&candidate.ID, &candidate.Relevance); err != nil {
 					break
 				}
 				result.Candidates = append(result.Candidates, candidate)
@@ -306,11 +318,36 @@ func (a *App) loadSearchCandidates(ctx context.Context, conn *sql.Conn, keyword,
 			if err != nil {
 				return nil, err
 			}
-			if result.Total > 0 || !indexed {
+			if len(result.Candidates) > 0 || !indexed {
 				break
 			}
 			// Preserve literal infix and pre-migration search compatibility.
 			// Negative results are cached; a hard deadline bounds cold misses.
+		}
+	}
+	// Probe only one row past the result window.  This preserves an exact total
+	// for ordinary result sets while preventing a million-row COUNT from
+	// monopolizing a connection.  When capped, the UI can still page through the
+	// bounded search window and receives a stable "5000+" marker.
+	if keyword != "" && len(result.Candidates) > 0 {
+		countCtx, cancel := context.WithTimeout(ctx, searchCountProbeBudget)
+		defer cancel()
+		countStatement, countArgs, _ := searchCandidateStatement(keyword, where, args, true)
+		countQuery := `SELECT COUNT(*) FROM (SELECT matches.id FROM (` + countStatement + `) AS matches LIMIT ?) AS bounded`
+		var count int64
+		countBindings := append(countArgs, searchCountProbeLimit)
+		if err := tx.QueryRowContext(countCtx, countQuery, countBindings...).Scan(&count); err == nil {
+			if count > searchWindowLimit {
+				result.Total = searchWindowLimit
+				result.TotalCapped = true
+			} else {
+				result.Total = count
+			}
+		} else {
+			// The candidate window is already valid.  Degrade to a bounded total
+			// instead of turning a usable search into "计算超时".
+			result.Total = int64(len(result.Candidates))
+			result.TotalCapped = len(result.Candidates) >= searchWindowLimit
 		}
 	}
 	if err = tx.Commit(); err != nil {
@@ -343,6 +380,8 @@ func (a *App) newSearchSnapshot(input Row, where string, args []any, size int64)
 		addSearchCandidate(&candidates, limit, searchCandidate{id: candidate.ID, relevance: candidate.Relevance, score: searchShuffleScore(token, candidate.ID)})
 	}
 	ids := orderedSearchIDs(candidates)
+	// The snapshot table intentionally stays schema-compatible with existing
+	// installs; a capped total is represented by the bounded window itself.
 	snapshot := Row{"query_hash": queryHash, "candidate_ids": encode(ids), "total": pool.Total, "window_total": len(ids), "page_size": size, "created_at": now(), "expires_at": future(2 * time.Hour)}
 	_, err = a.DB.Exec("INSERT INTO ts_search_snapshots(token_hash,query_hash,candidate_ids,total,window_total,page_size,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)", hash(token), snapshot["query_hash"], snapshot["candidate_ids"], pool.Total, len(ids), size, snapshot["created_at"], snapshot["expires_at"])
 	return snapshot, token, err

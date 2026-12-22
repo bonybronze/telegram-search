@@ -16,10 +16,15 @@ import (
 
 const (
 	botUpdateClaimChatBatch = 64
-	botUpdateWorkerCount    = 8
-	botUpdateClaimTimeout   = 2 * time.Second
-	botUpdatePollInterval   = 150 * time.Millisecond
-	botPriorityScanInterval = time.Second
+	// Candidate discovery must never GROUP BY the retained queue history. Each
+	// branch reads a bounded, due-only slice from its covering index and the
+	// outer grouping only deduplicates that small slice. This keeps fresh
+	// messages discoverable while an old backlog is draining.
+	botUpdateCandidateScanLimit = 1024
+	botUpdateWorkerCount        = 8
+	botUpdateClaimTimeout       = 2 * time.Second
+	botUpdatePollInterval       = 150 * time.Millisecond
+	botPriorityScanInterval     = time.Second
 	// Emergency interaction lane: only bot-addressed group /start updates in
 	// the latest bounded update-ID window, and only during a large backlog.
 	botUpdatePriorityBacklog = 1000
@@ -148,21 +153,26 @@ func (a *App) botQueueStatus(botID int64) Row {
 // scan of the bot's entire update history.
 func (a *App) botUpdateCandidates(ctx context.Context, botID int64, latest bool) ([]int64, error) {
 	at := time.Now().UnixMilli()
-	orderBy := "q.update_id ASC"
+	orderBy := "MIN(s.update_id) ASC"
 	if latest {
-		orderBy = "heads.latest_id DESC"
+		orderBy = "MAX(s.update_id) DESC"
 	}
-	rows, err := a.DB.QueryContext(ctx, `SELECT heads.chat_id FROM (
-			SELECT chat_id, MAX(id) AS latest_id,
-				COALESCE(MIN(IF(state='running',update_id,NULL)),MIN(update_id)) AS head_update
-			FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending_order)
-			WHERE bot_id=? AND state IN ('pending','running')
-			GROUP BY chat_id
-		) AS heads
-		STRAIGHT_JOIN ts_bot_update_queue AS q FORCE INDEX (uq_bot_update)
-			ON q.bot_id=? AND q.update_id=heads.head_update
-		WHERE (q.state='pending' AND q.not_before<=?) OR (q.state='running' AND q.lease_until<=?)
-		ORDER BY `+orderBy+` LIMIT ?`, botID, botID, at, at, botUpdateClaimChatBatch)
+	rows, err := a.DB.QueryContext(ctx, `SELECT s.chat_id
+		FROM (
+			(SELECT chat_id,update_id
+				FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_pending_order)
+				WHERE bot_id=? AND state='pending' AND not_before<=?
+				ORDER BY update_id ASC LIMIT ?)
+			UNION ALL
+			(SELECT chat_id,update_id
+				FROM ts_bot_update_queue FORCE INDEX (idx_bot_update_lease_order)
+				WHERE bot_id=? AND state='running' AND lease_until<=?
+				ORDER BY update_id ASC LIMIT ?)
+		) AS s
+		GROUP BY s.chat_id
+		ORDER BY `+orderBy+`
+		LIMIT ?`, botID, at, botUpdateCandidateScanLimit,
+		botID, at, botUpdateCandidateScanLimit, botUpdateClaimChatBatch)
 	if err != nil {
 		return nil, err
 	}
@@ -868,7 +878,11 @@ func (a *App) runBotChatTurn(ctx context.Context, botID, chatID, priorityUpdateI
 		}
 		return false, false, hasPending
 	}
-	jobCtx, cancel := context.WithCancel(ctx)
+	// A single update must not hold a queue worker forever when Telegram or
+	// MySQL is degraded. The lease renewer still protects longer media/admin
+	// actions, but the normal interaction path gets a hard upper bound and
+	// returns the job to the durable queue for retry.
+	jobCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	renewDone := make(chan error, 1)
 	go func() {
 		renewDone <- a.renewBotUpdateLease(jobCtx, cancel, job)
