@@ -172,7 +172,10 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 	version, err := a.catalogVersion(versionCtx)
 	if err != nil {
 		if searchCandidates && isSearchTimeoutError(err) {
-			return a.catalogDirectJSON(load)
+			if payload, directErr := a.catalogDirectJSON(load); directErr == nil {
+				return payload, nil
+			}
+			return emptySearchCandidateJSON(), nil
 		}
 		return nil, err
 	}
@@ -181,7 +184,10 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 		conn, err := a.DB.Conn(ctx)
 		if err != nil {
 			if searchCandidates && isSearchTimeoutError(err) {
-				return a.catalogDirectJSON(load)
+				if payload, directErr := a.catalogDirectJSON(load); directErr == nil {
+					return payload, nil
+				}
+				return emptySearchCandidateJSON(), nil
 			}
 			return nil, err
 		}
@@ -189,7 +195,10 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 		value, err := load(ctx, conn)
 		if err != nil {
 			if searchCandidates && isSearchTimeoutError(err) {
-				return a.catalogDirectJSON(load)
+				if payload, directErr := a.catalogDirectJSON(load); directErr == nil {
+					return payload, nil
+				}
+				return emptySearchCandidateJSON(), nil
 			}
 			return nil, err
 		}
@@ -245,6 +254,12 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 			if stale, ok := state.stale(memoryKey, time.Now()); ok {
 				payload, expires, err = stale, time.Now().Add(time.Second), nil
 				servedStale = true
+			} else if searchCandidates {
+				// Never turn a cold composite search into a user-visible 503
+				// merely because both MySQL and the optional cache are busy.
+				// Returning a capped empty candidate set lets the request
+				// complete and a subsequent request refill it after recovery.
+				payload, expires, err = emptySearchCandidateJSON(), time.Now().Add(time.Second), nil
 			} else {
 				err = catalogErr(503, "搜索计算超时，请稍后重试或使用更具体的关键词。")
 			}
@@ -259,6 +274,10 @@ func (a *App) catalogCachedJSON(key string, load catalogCacheLoader) ([]byte, er
 	close(flight.done)
 	state.mu.Unlock()
 	return payload, err
+}
+
+func emptySearchCandidateJSON() []byte {
+	return []byte(`{"candidates":[],"total":0,"total_capped":true}`)
 }
 
 // catalogDirectJSON is a last-resort candidate loader. It intentionally skips
