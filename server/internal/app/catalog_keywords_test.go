@@ -290,6 +290,12 @@ func TestCatalogBroadSearchFallbackBoundsBroadPosting(t *testing.T) {
 	if len(statements) != 2 {
 		t.Fatalf("expected full and fallback branches, got %d", len(statements))
 	}
+	full := statements[0].sql
+	if strings.Count(full, "SELECT resource_id,weight") != 2 ||
+		strings.Count(full, "ORDER BY resource_id DESC") != 2 ||
+		!strings.Contains(full, "LIMIT "+str(searchWindowLimit)) {
+		t.Fatalf("full intersection must cap both posting scans: %s", full)
+	}
 	fallback := statements[1].sql
 	if !strings.Contains(fallback, "SELECT resource_id,weight") ||
 		!strings.Contains(fallback, "ORDER BY resource_id DESC") ||

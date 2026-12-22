@@ -306,10 +306,22 @@ func broadSearchStatements(keyword, where string, args []any) []broadSearchState
 	fullArgs = append(fullArgs, locationTerm, categoryTerm)
 	fullArgs = append(fullArgs, args...)
 	full := `SELECT r.id, (` + searchPhraseScoreSQL + `)+h0.weight+h1.weight+10000 AS relevance
-		FROM ts_resource_search_terms h0 STRAIGHT_JOIN ts_resources r
-			ON r.id=h0.resource_id AND h0.term=CAST(? AS BINARY)
-		JOIN ts_resource_search_terms h1
-			ON h1.resource_id=r.id AND h1.term=CAST(? AS BINARY)
+		FROM (
+			SELECT resource_id,weight
+			FROM ts_resource_search_terms
+			WHERE term=CAST(? AS BINARY)
+			ORDER BY resource_id DESC
+			LIMIT ` + str(searchWindowLimit) + `
+		) h0 STRAIGHT_JOIN ts_resources r
+			ON r.id=h0.resource_id
+		JOIN (
+			SELECT resource_id,weight
+			FROM ts_resource_search_terms
+			WHERE term=CAST(? AS BINARY)
+			ORDER BY resource_id DESC
+			LIMIT ` + str(searchWindowLimit) + `
+		) h1
+			ON h1.resource_id=r.id
 		WHERE ` + where + `
 		ORDER BY relevance DESC,r.id DESC LIMIT ` + str(searchWindowLimit)
 
