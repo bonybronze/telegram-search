@@ -426,7 +426,12 @@ func (a *App) loadBoundedBroadCandidates(ctx context.Context, tx *sql.Tx, keywor
 		filterArgs = append(filterArgs, id)
 	}
 	filterArgs = append(filterArgs, args...)
-	rows, err := tx.QueryContext(ctx, "SELECT r.id FROM ts_resources r WHERE r.id IN ("+strings.Join(marks, ",")+") AND "+where, filterArgs...)
+	// This branch filters at most one posting window (5,000 IDs). Letting
+	// MySQL choose an index from the additional status/type predicates can
+	// turn that small candidate set into a scan of the full resource catalog
+	// on production-sized tables. Probe those IDs through the primary key,
+	// and keep the database-side execution budget below the request deadline.
+	rows, err := tx.QueryContext(ctx, "SELECT /*+ MAX_EXECUTION_TIME(3000) */ r.id FROM ts_resources r FORCE INDEX (PRIMARY) WHERE r.id IN ("+strings.Join(marks, ",")+") AND "+where, filterArgs...)
 	if err != nil {
 		return searchCandidateSet{}, true, err
 	}

@@ -140,6 +140,31 @@ func TestCatalogSearchScaleMySQL(t *testing.T) {
 			requests, concurrency, elapsed.Round(time.Millisecond),
 			searchPerformancePercentile(durations, 50), searchPerformancePercentile(durations, 95), durations[len(durations)-1].Round(time.Microsecond))
 	})
+	t.Run("composite_broad_candidate_window", func(t *testing.T) {
+		// Give the broad location concept a real posting list overlapping the
+		// broad server concept. This exercises the same bounded-ID filter used
+		// by a query such as "香港服务器" without touching the configured DB.
+		if _, err := a.DB.Exec(`INSERT INTO ts_resource_search_terms(term,resource_id,weight)
+			SELECT '~hong-kong',id,10 FROM ts_resources WHERE MOD(id,10)=0`); err != nil {
+			t.Fatal(err)
+		}
+		input := Row{"q": "香港服务器", "page_size": 12}
+		started := time.Now()
+		first, err := a.Search(input, "web")
+		cold := time.Since(started)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rowsOf(first["items"])) != 12 || integer(first["total"]) <= 12 ||
+			integer(first["total"]) > searchWindowLimit || !boolean(first["has_more"]) {
+			t.Fatalf("unexpected composite window: total=%v items=%d has_more=%v",
+				first["total"], len(rowsOf(first["items"])), first["has_more"])
+		}
+		if cold >= 3*time.Second {
+			t.Fatalf("composite cold search took %s; bounded lookup should finish before the request deadline", cold)
+		}
+		t.Logf("composite broad cold search duration=%s total=%v", cold.Round(time.Microsecond), first["total"])
+	})
 }
 
 func searchPerformancePlanHints(value any) []Row {
