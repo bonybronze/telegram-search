@@ -16,16 +16,18 @@ var groupSpamDestinationPattern = regexp.MustCompile(`(?i)(?:https?://|tg://|www
 var groupSpamOffers = []string{
 	"源头批发", "账号批发", "批发供应", "批发", "出售", "现货", "低价", "价格实惠",
 	"全网最低", "自助下单", "自动发卡", "自助发卡", "快递面交", "面交", "招代理",
-	"代充", "代刷", "接单",
+	"代充", "代刷", "接单", "招跑分", "招车队", "招码商", "招募长期合作",
+	"商城模式跑分", "实力总代", "可接定制", "定制外型",
 }
 var groupSpamCallsToAction = []string{
 	"咨询联系", "联系客服", "欢迎咨询", "咨询客服", "联系我", "私聊", "私信",
 	"加我", "加群", "点击领取", "立即领取", "领取红包", "马上下单", "自助下单", "自助发卡",
-	"自助操作", "赶快行动",
+	"自助操作", "赶快行动", "需要请点击", "点击链接", "官方网站", "联系方式", "欢迎验证",
 }
 var groupSpamRiskSubjects = []string{
 	"洗口令", "洗钱", "洗资", "洗資", "假币", "假幣", "跑分", "刷粉", "刷赞",
 	"刷讚", "涨粉", "賣號", "卖号", "买号", "買號", "出售账号", "账号批发",
+	"迷药", "春药", "聽話水", "听话水", "针孔摄像头", "针孔攝像頭",
 }
 
 func groupSpamNormalize(text string) string {
@@ -251,7 +253,11 @@ func groupSpamReason(message, group Row) string {
 	destination := groupSpamHasDestination(message)
 	// Contacts supply their own destination; checklists still need concrete
 	// promotional language, not merely several tasks or account-related words.
-	if offer && (risk || action && destination) {
+	// Certain explicit high-risk products (for example, drugs or covert
+	// cameras) are often advertised without the usual "low price/sale" words.
+	// Require a second commercial signal for those too; an isolated mention in
+	// a warning or discussion must not be enough to delete a message.
+	if risk && (offer || action && destination) || offer && action && destination {
 		if contact {
 			return "垃圾信息：联系人广告"
 		}

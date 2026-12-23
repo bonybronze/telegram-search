@@ -458,9 +458,29 @@ func securityAdReason(m, group Row) string {
 			}
 		}
 	}
+	// Inline buttons can hide their destination behind harmless-looking
+	// labels. Check the URL fields as well as visible message text so strict
+	// link filtering still works when block_link_buttons is disabled.
+	for _, line := range rowsOfRows(object(m["reply_markup"])["inline_keyboard"]) {
+		for _, button := range line {
+			urls = append(urls, str(button["url"]), str(object(button["login_url"])["url"]),
+				str(object(button["web_app"])["url"]))
+		}
+	}
 	urls = append(urls, regexp.MustCompile(`(?i)(?:https?://|tg://|www\.|t\.me/|telegram\.me/)[^\s<>()]+`).FindAllString(text, -1)...)
+	// Telegram doesn't always send a URL entity for a bare domain such as
+	// "example.com". Require a domain-shaped token (not an email suffix) and
+	// use the same allow_domains check as explicit links.
+	for _, match := range securityBareDomainPattern.FindAllStringSubmatch(text, -1) {
+		if len(match) > 1 {
+			urls = append(urls, match[1])
+		}
+	}
 	for _, link := range urls {
 		link = securityClean(link)
+		if link == "" {
+			continue
+		}
 		if !strings.Contains(link, "://") {
 			link = "https://" + link
 		}
@@ -483,6 +503,8 @@ func securityAdReason(m, group Row) string {
 	}
 	return ""
 }
+
+var securityBareDomainPattern = regexp.MustCompile(`(?i)(?:^|[^\pL\pN_@.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::[0-9]{1,5})?(?:/[^\s<>()]*)?)`)
 
 func validateGroupSettings(input Row) (Row, error) {
 	out := Row{}

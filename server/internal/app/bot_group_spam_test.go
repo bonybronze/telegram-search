@@ -28,6 +28,8 @@ func TestGroupSpamScreenshotPatterns(t *testing.T) {
 		{"hidden_link", Row{"text": "低价账号，欢迎咨询", "entities": []Row{{"type": "text_link", "url": "https://example.org/sales"}}}, "推广引流"},
 		{"checklist_hidden_link", Row{"checklist": Row{"title": "低价自助下单", "tasks": []Row{{"text": "点击购买", "text_entities": []Row{{"type": "text_link", "url": "https://example.org/sales"}}}}}}, "任务清单营销"},
 		{"button", Row{"text": "低价账号", "reply_markup": Row{"inline_keyboard": [][]Row{{{"text": "咨询联系", "url": "https://example.org/sales"}}}}}, "推广引流"},
+		{"illicit_product_ad", Row{"text": "专业迷药-春药-听话水-针孔摄像头\n可接任何定制外型\n需要请点击链接 https://t.me/example_sales"}, "推广引流"},
+		{"money_mule_recruitment", Row{"text": "招跑分 招车队 招码商 商城模式跑分，招募长期合作。无需押金，红利实时结算，实力总代线路欢迎验证。联系方式 @sample_agent 官网 sample.example.com"}, "推广引流"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, message := range []Row{tc.message, decode(encode(tc.message))} {
@@ -62,6 +64,7 @@ func TestGroupSpamPreservesOrdinaryDiscussion(t *testing.T) {
 			"quote": Row{"text": "低价出售账号，咨询联系 @sample_agent"},
 		},
 		"bare_risk_discussion": {"text": "@sample_admin", "quote": Row{"text": "请警惕洗钱犯罪"}},
+		"drug_warning":         {"text": "警方提醒：勿信迷药广告，遇到请举报。"},
 		"quoted_only":          {"text": "谢谢提醒", "quote": Row{"text": "低价出售账号，咨询联系 @sample_agent"}},
 		"normal_external":      {"text": "这个方案不错", "external_reply": Row{"origin": Row{"type": "channel"}}},
 		"account_discussion":   {"text": "我的账号登录不上，请教如何解决"},

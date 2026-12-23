@@ -86,6 +86,15 @@ func TestSecurityAdRules(t *testing.T) {
 		{"utf16_entity", Row{"text": "😀 evil.test", "entities": []any{Row{"type": "url", "offset": 3, "length": 9}}}, "链接"},
 		{"caption", Row{"caption": "t.me/advert"}, "链接"},
 		{"allow_trailing_dot", Row{"text": "https://example.com./path"}, ""},
+		{"bare_domain", Row{"text": "官方网站：YZGPF.COM"}, "链接"},
+		{"allowed_bare_domain", Row{"text": "文档见 api.example.com/guide"}, ""},
+		{"email_not_bare_domain", Row{"text": "联系 person@evil.test"}, ""},
+		{"inline_button", Row{"text": "点此查看", "reply_markup": Row{"inline_keyboard": [][]Row{
+			{{"text": "官方网站点击这里", "url": "https://evil.test"}},
+		}}}, "链接"},
+		{"allowed_inline_button", Row{"reply_markup": Row{"inline_keyboard": [][]Row{
+			{{"text": "文档", "url": "https://api.example.com/guide"}},
+		}}}, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
