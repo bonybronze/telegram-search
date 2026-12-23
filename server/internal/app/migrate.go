@@ -39,7 +39,7 @@ const groupMessageLengthDefaultMigration = "036_group_message_length_default"
 
 var (
 	versionedMigrationFiles = []string{"005_bot_security.sql", "006_commerce.sql", "007_go_identity.sql", "008_group_management.sql", "009_resource_recommendations.sql", "010_bot_commerce.sql", "011_commerce_proofs.sql", "012_bot_chat_cleanup.sql", "013_installation.sql"}
-	migrationFiles          = append(append([]string{"001_initial.sql", "002_admin_rbac.sql"}, versionedMigrationFiles...), resourceSearchMigration+".sql", channelIngestionMigration+".sql", resourceMetadataTagsMigration+".sql", chatMetadataRefreshMigration+".sql", botTransientCleanupMigration+".sql", botUpdateQueueMigration+".sql", groupAutomationMigration+".sql", catalogScaleMigration+".sql", botSubmissionBatchesMigration+".sql", affiliateMigration+".sql", botUpdateQueueScaleMigration+".sql", botUpdatePriorityLaneMigration+".sql")
+	migrationFiles          = append(append([]string{"001_initial.sql", "002_admin_rbac.sql"}, versionedMigrationFiles...), resourceSearchMigration+".sql", channelIngestionMigration+".sql", resourceMetadataTagsMigration+".sql", chatMetadataRefreshMigration+".sql", botTransientCleanupMigration+".sql", botUpdateQueueMigration+".sql", groupAutomationMigration+".sql", catalogScaleMigration+".sql", botSubmissionBatchesMigration+".sql", affiliateMigration+".sql", botUpdateQueueScaleMigration+".sql", botUpdatePriorityLaneMigration+".sql", groupMessageLengthDefaultMigration+".sql")
 	migrationVersions       = func() []string {
 		versions := []string{"003_bot_search", "004_catalog_identity"}
 		for _, file := range versionedMigrationFiles {

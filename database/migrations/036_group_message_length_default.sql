@@ -1,0 +1,2 @@
+-- The one-time group message length backfill and default change are applied
+-- in migrate.go so they can be guarded by the version marker.
