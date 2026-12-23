@@ -9,7 +9,7 @@ import (
 
 func TestGroupSpamBanMySQLActionsAndBoundaries(t *testing.T) {
 	for _, variant := range []string{
-		"success", "edited", "command", "contact", "checklist", "external_reply",
+		"success", "edited", "command", "length_command", "contact", "checklist", "external_reply",
 		"disabled", "master_off", "length_only", "media_only", "ad_only",
 		"administrator", "creator", "anonymous_admin", "sender_channel", "missing_sender", "bot_sender",
 		"delete_failed", "self_permission_missing", "self_check_failed", "sender_check_failed",
@@ -32,13 +32,18 @@ func TestGroupSpamBanMySQLActionsAndBoundaries(t *testing.T) {
 			wantDelete, wantBan, wantHandled := 1, 0, true
 			diagnostic := ""
 			switch variant {
-			case "success", "edited", "command", "basic_group":
+			case "success", "edited", "command", "length_command", "basic_group":
 				wantBan = 1
 				if variant == "edited" {
 					message["edit_date"] = 1700000000
 				}
 				if variant == "command" {
 					message["text"] = "/add 样例垃圾"
+				}
+				if variant == "length_command" {
+					message["text"] = "/add " + strings.Repeat("长广告内容", 20)
+					wantBan = 0
+					_, err = a.DB.Exec("UPDATE ts_bot_groups SET spam_enabled=0,spam_keywords='',ad_mode='off',message_max_chars=20 WHERE id=?", group["id"])
 				}
 				if variant == "basic_group" {
 					chat["type"] = "group"
@@ -160,7 +165,7 @@ func TestGroupSpamBanMySQLActionsAndBoundaries(t *testing.T) {
 				}
 			}
 			var handled bool
-			if variant == "command" {
+			if variant == "command" || variant == "length_command" {
 				handled, err = a.moderateGroupSpam(ctx, message, botID)
 			} else {
 				handled, err = a.Moderate(ctx, message, botID)

@@ -118,12 +118,12 @@ func renderGroupWelcome(template string, user, chat, bot Row, memberCount int64)
 }
 
 func groupMessageReason(m, group Row) string {
+	if reason := groupMessageLengthReason(m, group); reason != "" {
+		return reason
+	}
 	text := str(m["text"])
 	if text == "" {
 		text = str(m["caption"])
-	}
-	if limit := integer(group["message_max_chars"]); limit > 0 && int64(utf8.RuneCountInString(text)) > limit {
-		return fmt.Sprintf("消息超长（%d 字 / 上限 %d 字）", utf8.RuneCountInString(text), limit)
 	}
 	if limit := integer(group["message_max_lines"]); limit > 0 && int64(groupMessageLines(text)) > limit {
 		return fmt.Sprintf("消息行数过多（%d 行 / 上限 %d 行）", groupMessageLines(text), limit)
@@ -145,6 +145,21 @@ func groupMessageReason(m, group Row) string {
 		return reason
 	}
 	return securityAdReason(m, group)
+}
+
+// Message length is an independent spam signal. It deliberately does not
+// depend on keywords, links, or the configured ad_mode.
+func groupMessageLengthReason(m, group Row) string {
+	text := str(m["text"])
+	if text == "" {
+		text = str(m["caption"])
+	}
+	limit := integer(group["message_max_chars"])
+	length := utf8.RuneCountInString(text)
+	if limit > 0 && int64(length) > limit {
+		return fmt.Sprintf("消息超长（%d 字 / 上限 %d 字）", length, limit)
+	}
+	return ""
 }
 
 func groupPermissions(input Row) Row {

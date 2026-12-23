@@ -35,6 +35,7 @@ const affiliateMigration = "032_affiliate"
 const personalResourcesMigration = "033_personal_resources"
 const botUpdateQueueScaleMigration = "034_bot_update_queue_scale"
 const botUpdatePriorityLaneMigration = "035_bot_update_priority_lane"
+const groupMessageLengthDefaultMigration = "036_group_message_length_default"
 
 var (
 	versionedMigrationFiles = []string{"005_bot_security.sql", "006_commerce.sql", "007_go_identity.sql", "008_group_management.sql", "009_resource_recommendations.sql", "010_bot_commerce.sql", "011_commerce_proofs.sql", "012_bot_chat_cleanup.sql", "013_installation.sql"}
@@ -44,7 +45,7 @@ var (
 		for _, file := range versionedMigrationFiles {
 			versions = append(versions, strings.TrimSuffix(file, ".sql"))
 		}
-		return append(versions, groupWelcomeMigration, groupSearchRightsMigration, resourceSearchMigration, submissionMembersMigration, channelIngestionMigration, resourceMetadataTagsMigration, channelAdminRightsMigration, chatMetadataRefreshMigration, botTransientCleanupMigration, groupControlPanelMigration, groupSearchToggleMigration, groupSpamGuardMigration, botUpdateQueueMigration, groupSpamDefaultsMigration, groupSpamBanMigration, groupAutomationMigration, catalogScaleMigration, botSubmissionBatchesMigration, affiliateMigration, personalResourcesMigration, botUpdateQueueScaleMigration, botUpdatePriorityLaneMigration)
+		return append(versions, groupWelcomeMigration, groupSearchRightsMigration, resourceSearchMigration, submissionMembersMigration, channelIngestionMigration, resourceMetadataTagsMigration, channelAdminRightsMigration, chatMetadataRefreshMigration, botTransientCleanupMigration, groupControlPanelMigration, groupSearchToggleMigration, groupSpamGuardMigration, botUpdateQueueMigration, groupSpamDefaultsMigration, groupSpamBanMigration, groupAutomationMigration, catalogScaleMigration, botSubmissionBatchesMigration, affiliateMigration, personalResourcesMigration, botUpdateQueueScaleMigration, botUpdatePriorityLaneMigration, groupMessageLengthDefaultMigration)
 	}()
 	errMigrationBusy = errors.New("另一个数据库迁移正在运行。")
 	errLegacyCatalog = errors.New("旧版收录表尚未完成链接去重迁移，请先运行原版 app:upgrade-catalog，再迁移 Go。")
@@ -136,7 +137,7 @@ func (a *App) applyMigrations(ctx context.Context, conn *sql.Conn, actor int64) 
 			"spam_keywords":               "VARCHAR(2000) NOT NULL DEFAULT ''",
 			"last_block_reason":           "VARCHAR(255) NOT NULL DEFAULT ''",
 			"last_blocked_at":             "BIGINT UNSIGNED NOT NULL DEFAULT 0",
-			"message_max_chars":           "INT UNSIGNED NOT NULL DEFAULT 0",
+			"message_max_chars":           "INT UNSIGNED NOT NULL DEFAULT 200",
 			"message_max_lines":           "INT UNSIGNED NOT NULL DEFAULT 0",
 			"block_link_buttons":          "TINYINT UNSIGNED NOT NULL DEFAULT 0",
 			"block_repeats":               "TINYINT UNSIGNED NOT NULL DEFAULT 0",
@@ -204,6 +205,18 @@ func (a *App) applyMigrations(ctx context.Context, conn *sql.Conn, actor int64) 
 			return err
 		}
 	}
+	var messageLengthDefaultApplied bool
+	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM ts_schema_migrations WHERE version=?)", groupMessageLengthDefaultMigration).Scan(&messageLengthDefaultApplied); err != nil {
+		return err
+	}
+	if !messageLengthDefaultApplied {
+		// Keep a sensible anti-ad baseline on new groups and upgrade existing
+		// groups that still have the old unlimited default. Explicit non-zero
+		// per-group limits remain untouched.
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE ts_bot_groups ALTER COLUMN message_max_chars SET DEFAULT 200"); err != nil {
+			return err
+		}
+	}
 
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -262,6 +275,17 @@ func (a *App) applyMigrations(ctx context.Context, conn *sql.Conn, actor int64) 
 				// Apply the requested defaults to existing groups once. Future
 				// upgrades must preserve rules that an administrator turns off.
 				if _, e = tx.ExecContext(ctx, "UPDATE ts_bot_groups SET spam_enabled=1,spam_block_contacts=1,spam_block_checklists=1,spam_block_external_replies=1"); e != nil {
+					return e
+				}
+			}
+		}
+		if version == groupMessageLengthDefaultMigration {
+			inserted, e := result.RowsAffected()
+			if e != nil {
+				return e
+			}
+			if inserted > 0 {
+				if _, e = tx.ExecContext(ctx, "UPDATE ts_bot_groups SET message_max_chars=200 WHERE message_max_chars=0"); e != nil {
 					return e
 				}
 			}

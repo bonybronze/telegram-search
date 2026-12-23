@@ -49,7 +49,7 @@ const defaults: Record<string, any> = {
   ad_keywords: "",
   allow_domains: "",
   flood_limit: 0,
-  message_max_chars: 0,
+  message_max_chars: 200,
   message_max_lines: 0,
   block_media: 0,
   block_forwards: 0,
@@ -756,8 +756,8 @@ onMounted(load);
                 :disabled="!write('message_max_chars')"
               />
               <p class="field-help">
-                0
-                为关闭。文字和媒体说明均计数；超长消息静默删除，不回复、不搜索。
+                默认 200 字；超长消息独立按广告拦截，不依赖关键词，静默删除且不回复、不搜索。设为
+                0 可关闭本群字数上限。
               </p>
             </el-form-item>
             <el-form-item

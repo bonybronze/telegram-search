@@ -33,6 +33,9 @@ func TestGroupModerationLineCounts(t *testing.T) {
 	if got := groupMessageReason(Row{"text": "中😀\n文"}, Row{"message_max_chars": 3, "message_max_lines": 1}); !strings.Contains(got, "4 字 / 上限 3 字") {
 		t.Fatal("character count must remain the first violation", got)
 	}
+	if got := groupMessageReason(Row{"text": strings.Repeat("普通内容", 5)}, Row{"message_max_chars": 10, "ad_mode": "off", "spam_enabled": 0}); !strings.Contains(got, "消息超长") {
+		t.Fatal("message length alone should classify an ad even with keyword and ad rules disabled", got)
+	}
 }
 
 func TestGroupModerationLinkButtons(t *testing.T) {

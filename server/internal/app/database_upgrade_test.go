@@ -53,7 +53,13 @@ func TestDatabaseUpgrade(t *testing.T) {
 	if _, err = db.Exec("INSERT INTO ts_settings(name,value) VALUES('site_name','Upgrade fixture')"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = db.Exec("ALTER TABLE ts_bot_groups ALTER COLUMN message_max_chars SET DEFAULT 0"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.Exec("INSERT INTO ts_bot_groups(bot_id,chat_id,title,ad_keywords,allow_domains,welcome_enabled,welcome_template,created_at,updated_at) VALUES(1,-42,'Upgrade test','','',0,?,?,?)", "自定义欢迎 {{mention}}", now(), now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("INSERT INTO ts_bot_groups(bot_id,chat_id,title,ad_keywords,allow_domains,message_max_chars,welcome_enabled,welcome_template,created_at,updated_at) VALUES(2,-43,'Custom limit test','','',73,0,'自定义欢迎',?,?)", now(), now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = db.Exec("ALTER TABLE ts_bot_groups DROP COLUMN search_enabled, DROP COLUMN message_max_lines, DROP COLUMN block_link_buttons, DROP COLUMN block_repeats, DROP COLUMN cleanup_service_messages, DROP COLUMN spam_enabled, DROP COLUMN spam_block_contacts, DROP COLUMN spam_block_checklists, DROP COLUMN spam_block_external_replies, DROP COLUMN spam_keywords, DROP COLUMN last_block_reason, DROP COLUMN last_blocked_at"); err != nil {
@@ -173,10 +179,32 @@ func TestDatabaseUpgrade(t *testing.T) {
 	if str(spamRules["spam_keywords"]) != "" || str(spamRules["last_block_reason"]) != "" || integer(spamRules["last_blocked_at"]) != 0 {
 		t.Fatal("upgrade must initialize empty spam keywords and diagnostics", spamRules)
 	}
+	messageLimit, err := one(db, "SELECT message_max_chars FROM ts_bot_groups WHERE bot_id=1 AND chat_id=-42")
+	if err != nil || integer(messageLimit["message_max_chars"]) != 200 {
+		t.Fatal("length migration must backfill the old unlimited default to 200", messageLimit, err)
+	}
+	messageLimit, err = one(db, "SELECT message_max_chars FROM ts_bot_groups WHERE bot_id=2 AND chat_id=-43")
+	if err != nil || integer(messageLimit["message_max_chars"]) != 73 {
+		t.Fatal("length migration must preserve explicitly customized limits", messageLimit, err)
+	}
+	columnDefault, err := one(db, "SELECT COLUMN_DEFAULT AS default_value FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='ts_bot_groups' AND column_name='message_max_chars'")
+	if err != nil || str(columnDefault["default_value"]) != "200" {
+		t.Fatal("new groups must default to a 200-character limit", columnDefault, err)
+	}
+	if _, err = a.rememberSecurityGroup(3, Row{"id": -44, "title": "New length default"}, 9); err != nil {
+		t.Fatal(err)
+	}
+	messageLimit, err = one(db, "SELECT message_max_chars FROM ts_bot_groups WHERE bot_id=3 AND chat_id=-44")
+	if err != nil || integer(messageLimit["message_max_chars"]) != 200 {
+		t.Fatal("newly recorded groups must use the 200-character default", messageLimit, err)
+	}
 	if _, err = db.Exec("UPDATE ts_bot_groups SET spam_enabled=0,spam_block_contacts=0,spam_block_checklists=0,spam_block_external_replies=0,spam_keywords=?,last_block_reason='关键词：购买账号',last_blocked_at=876543 WHERE bot_id=1 AND chat_id=-42", "招聘代理\n购买账号"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec("UPDATE ts_bot_groups SET search_enabled=0,message_max_lines=3,block_link_buttons=1,block_repeats=1,cleanup_service_messages=1,rights_checked_at=654321 WHERE bot_id=1 AND chat_id=-42"); err != nil {
+	if _, err = db.Exec("UPDATE ts_bot_groups SET search_enabled=0,message_max_chars=0,message_max_lines=3,block_link_buttons=1,block_repeats=1,cleanup_service_messages=1,rights_checked_at=654321 WHERE bot_id=1 AND chat_id=-42"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("UPDATE ts_bot_groups SET message_max_chars=91 WHERE bot_id=2 AND chat_id=-43"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec("UPDATE ts_bot_groups SET welcome_enabled=0 WHERE bot_id=1 AND chat_id=-42"); err != nil {
@@ -194,6 +222,14 @@ func TestDatabaseUpgrade(t *testing.T) {
 	newRules, err = one(db, "SELECT search_enabled,message_max_lines,block_link_buttons,block_repeats,cleanup_service_messages,rights_checked_at FROM ts_bot_groups WHERE bot_id=1 AND chat_id=-42")
 	if err != nil || integer(newRules["search_enabled"]) != 0 || integer(newRules["message_max_lines"]) != 3 || integer(newRules["block_link_buttons"]) != 1 || integer(newRules["block_repeats"]) != 1 || integer(newRules["cleanup_service_messages"]) != 1 || integer(newRules["rights_checked_at"]) != 654321 {
 		t.Fatal("repeated upgrade must preserve configured rules and fresh rights", newRules, err)
+	}
+	messageLimit, err = one(db, "SELECT message_max_chars FROM ts_bot_groups WHERE bot_id=1 AND chat_id=-42")
+	if err != nil || integer(messageLimit["message_max_chars"]) != 0 {
+		t.Fatal("repeated migration must preserve a manually disabled length limit", messageLimit, err)
+	}
+	messageLimit, err = one(db, "SELECT message_max_chars FROM ts_bot_groups WHERE bot_id=2 AND chat_id=-43")
+	if err != nil || integer(messageLimit["message_max_chars"]) != 91 {
+		t.Fatal("repeated migration must preserve customized length limits", messageLimit, err)
 	}
 	spamRules, err = one(db, "SELECT spam_enabled,spam_block_contacts,spam_block_checklists,spam_block_external_replies,spam_keywords,last_block_reason,last_blocked_at FROM ts_bot_groups WHERE bot_id=1 AND chat_id=-42")
 	if err != nil || integer(spamRules["spam_enabled"]) != 0 || integer(spamRules["spam_block_contacts"]) != 0 || integer(spamRules["spam_block_checklists"]) != 0 || integer(spamRules["spam_block_external_replies"]) != 0 || str(spamRules["spam_keywords"]) != "招聘代理\n购买账号" || str(spamRules["last_block_reason"]) != "关键词：购买账号" || integer(spamRules["last_blocked_at"]) != 876543 {

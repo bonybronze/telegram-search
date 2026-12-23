@@ -820,12 +820,18 @@ func (a *App) moderateGroupContent(ctx context.Context, m Row, botID int64, spam
 	if err != nil {
 		return false, err
 	}
-	if group == nil || spamOnly && !boolean(group["spam_enabled"]) || !spamOnly && !groupContentModerationEnabled(group) {
+	if group == nil || spamOnly && !boolean(group["spam_enabled"]) && integer(group["message_max_chars"]) == 0 ||
+		!spamOnly && !groupContentModerationEnabled(group) {
 		return false, nil
 	}
 	reason := ""
 	if spamOnly {
-		reason = groupSpamReason(m, group)
+		if boolean(group["spam_enabled"]) {
+			reason = groupSpamReason(m, group)
+		}
+		if reason == "" {
+			reason = groupMessageLengthReason(m, group)
+		}
 	} else {
 		reason = groupMessageReason(m, group)
 		floodReason, err := a.groupFloodReason(botID, chat, user, m, group)

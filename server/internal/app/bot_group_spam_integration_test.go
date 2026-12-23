@@ -244,21 +244,31 @@ func TestGroupSpamMySQLPreservesReportsAndLocalModeratorMentions(t *testing.T) {
 
 func TestGroupSpamMySQLCommandsCannotBypassSpamButAdminsStayExempt(t *testing.T) {
 	for _, command := range []struct {
-		name, text string
-		edited     bool
+		name, text, wantReason string
+		edited                 bool
+		lengthOnly             bool
 	}{
-		{"update", "/update 样例垃圾", false},
-		{"add", "/add 样例垃圾", false},
-		{"ads", "/ads 样例垃圾", false},
-		{"edited_update", "/update 样例垃圾", true},
-		{"other_bot_update", "/update@other_bot 样例垃圾", false},
+		{name: "update", text: "/update 样例垃圾", wantReason: "样例垃圾"},
+		{name: "add", text: "/add 样例垃圾", wantReason: "样例垃圾"},
+		{name: "ads", text: "/ads 样例垃圾", wantReason: "样例垃圾"},
+		{name: "edited_update", text: "/update 样例垃圾", wantReason: "样例垃圾", edited: true},
+		{name: "other_bot_update", text: "/update@other_bot 样例垃圾", wantReason: "样例垃圾"},
+		{name: "length_add", text: "/add " + strings.Repeat("超长广告", 8), wantReason: "消息超长", lengthOnly: true},
 	} {
 		for _, administrator := range []bool{false, true} {
 			t.Run(command.name+"_admin_"+str(administrator), func(t *testing.T) {
 				f := newGroupManagementFixture(t)
 				// A tiny ordinary-content limit would block these commands if the
-				// early command guard accidentally used the complete rule set.
-				if _, err := f.a.DB.Exec("UPDATE ts_bot_groups SET spam_enabled=1,spam_keywords='样例垃圾',message_max_chars=1 WHERE bot_id=? AND chat_id=?", f.bot["id"], f.chat["id"]); err != nil {
+				// early command guard accidentally used the complete rule set. The
+				// length_add case deliberately has no spam keywords/ad rule: length
+				// alone must classify it as an ad and stop command dispatch.
+				spamEnabled, spamKeywords, messageLimit := 1, "样例垃圾", 1
+				if command.lengthOnly {
+					spamEnabled, spamKeywords, messageLimit = 0, "", 20
+				}
+				_, err := f.a.DB.Exec("UPDATE ts_bot_groups SET spam_enabled=?,spam_keywords=?,ad_mode='off',message_max_chars=? WHERE bot_id=? AND chat_id=?",
+					spamEnabled, spamKeywords, messageLimit, f.bot["id"], f.chat["id"])
+				if err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() {
@@ -291,8 +301,8 @@ func TestGroupSpamMySQLCommandsCannotBypassSpamButAdminsStayExempt(t *testing.T)
 				if f.methodCount("getChatMember") != 1 || f.methodCount("deleteMessage") != 1 || integer(record["blocked_count"]) != 1 {
 					t.Fatal("command dispatch bypassed spam moderation", f.calls, record)
 				}
-				if !strings.Contains(str(record["last_block_reason"]), "样例垃圾") {
-					t.Fatal("command guard ran ordinary length rules instead of spam-only checks", record)
+				if !strings.Contains(str(record["last_block_reason"]), command.wantReason) {
+					t.Fatal("command guard did not apply the expected independent moderation rule", record)
 				}
 				for _, call := range f.calls {
 					if str(call["method"]) == "deleteMessage" && integer(object(call["params"])["message_id"]) != 8300 {

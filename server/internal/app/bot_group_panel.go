@@ -149,7 +149,7 @@ func groupPanelChanges(action string) (Row, string, error) {
 		return Row{"ad_mode": "strict", "block_forwards": 1, "message_max_chars": 50, "message_max_lines": 3, "block_link_buttons": 1, "block_repeats": 1}, "ads", nil
 	}
 	if action == "preset:off" {
-		return Row{"ad_mode": "off", "block_forwards": 0, "block_media": 0, "message_max_chars": 0, "message_max_lines": 0, "block_link_buttons": 0, "block_repeats": 0, "flood_limit": 0}, "ads", nil
+		return Row{"ad_mode": "off", "block_forwards": 0, "block_media": 0, "message_max_chars": 200, "message_max_lines": 0, "block_link_buttons": 0, "block_repeats": 0, "flood_limit": 0}, "ads", nil
 	}
 	parts := strings.Split(action, ":")
 	if len(parts) != 3 || parts[0] != "set" {
@@ -196,7 +196,7 @@ func (a *App) groupPanelView(ctx context.Context, botID int64, group Row, page s
 		rows = append(rows, []Row{b("确认开启删除并封禁", "set:spam_ban_users:1", "lock"), b("取消", "ads", "left")})
 	case "ads":
 		title = "广告拦截"
-		body = "广告规则：" + adLabels[str(group["ad_mode"])] + "\n转发拦截：" + groupPanelState(boolean(group["block_forwards"])) + "　媒体拦截：" + groupPanelState(boolean(group["block_media"])) + "\n链接按钮：" + groupPanelState(boolean(group["block_link_buttons"])) + "　重复消息：" + groupPanelState(boolean(group["block_repeats"])) + fmt.Sprintf("\n消息上限：%d 字 / %d 行（0 不限制）\n防刷屏：每人 10 秒 %d 条（0 关闭）", integer(group["message_max_chars"]), integer(group["message_max_lines"]), integer(group["flood_limit"]))
+		body = "广告规则：" + adLabels[str(group["ad_mode"])] + "\n转发拦截：" + groupPanelState(boolean(group["block_forwards"])) + "　媒体拦截：" + groupPanelState(boolean(group["block_media"])) + "\n链接按钮：" + groupPanelState(boolean(group["block_link_buttons"])) + "　重复消息：" + groupPanelState(boolean(group["block_repeats"])) + fmt.Sprintf("\n消息上限：%d 字 / %d 行（字数默认 200，0 不限制）\n防刷屏：每人 10 秒 %d 条（0 关闭）", integer(group["message_max_chars"]), integer(group["message_max_lines"]), integer(group["flood_limit"]))
 		body += "\n垃圾信息自动删除：" + groupPanelState(boolean(group["spam_enabled"])) + "\n联系人名片拦截：" + groupPanelState(boolean(group["spam_enabled"]) && boolean(group["spam_block_contacts"]))
 		body += "\n\n严格预设：链接与关键词、转发、链接按钮、重复消息，最多 50 字 / 3 行。关键词仅匹配你配置的词表。可能拦截正常消息，请按群用途选择。\n群主和管理员免拦截；命中后删除该消息，不回复搜索结果。"
 		body += "\n垃圾信息规则在后台「群组安全」单独配置，关闭附加限制不会关闭垃圾拦截。"
@@ -219,8 +219,8 @@ func (a *App) groupPanelView(ctx context.Context, botID int64, group Row, page s
 		rows = append(rows, []Row{b("字数与行数", "limits", "file"), b("词表与允许域名", "words", "edit")})
 	case "limits":
 		title = "消息长度限制"
-		body = fmt.Sprintf("当前字数上限：%d 字\n当前行数上限：%d 行\n\n0 表示关闭对应群消息限制。正文和图片说明都检查，中文、字母、数字分别计数。\n群主和管理员免群消息拦截。搜索词仍遵循系统搜索长度限制。", integer(group["message_max_chars"]), integer(group["message_max_lines"]))
-		setting("", "message_max_chars", "50 字", "50", "100 字", "100", "200 字", "200", "不限字数", "0")
+		body = fmt.Sprintf("当前字数上限：%d 字\n当前行数上限：%d 行\n\n默认 200 字，超过即按超长广告删除，不依赖关键词；你可以调整，0 表示关闭字数限制。正文和图片说明都检查，中文、字母、数字分别计数。\n群主和管理员免群消息拦截。搜索词仍遵循系统搜索长度限制。", integer(group["message_max_chars"]), integer(group["message_max_lines"]))
+		setting("", "message_max_chars", "50 字", "50", "100 字", "100", "200 字（默认）", "200", "不限字数", "0")
 		setting("", "message_max_lines", "3 行", "3", "5 行", "5", "10 行", "10", "不限行数", "0")
 		body += "\n\n自定义字数：/maxlength 200"
 	case "verify", "join":
